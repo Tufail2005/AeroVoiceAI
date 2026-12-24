@@ -1,215 +1,117 @@
-# 🎙️ AeroVoiceAI
+# AeroVoiceAI
 
-> ⚡ **Real-Time Conversational AI Agent**  
-> Hybrid Cloud + Local (4GB VRAM) architecture with agentic RAG capabilities.
+AeroVoiceAI is a browser-based voice assistant. Speak into your microphone and hear the assistant's reply as it is synthesized. The browser uses the same WebSocket protocol in both engine modes. The Node.js backend selects the speech and language-model providers when a client connects.
 
----
+## Architecture
 
-## ✨ Overview
+| Component | Current implementation |
+| --- | --- |
+| Browser | Next.js 16, React 19, TypeScript, and Tailwind CSS 4. The client uses the browser's microphone and Web Audio APIs for capture and playback. |
+| Backend | Express 5 and `ws` share one Node.js HTTP server. `backend/src/server.ts` exposes `GET /api/health` and passes WebSocket connections to `backend/src/orchestrator.ts`. |
+| Cloud engines | Deepgram Nova-3 for speech recognition (`en-IN`), Groq's `openai/gpt-oss-20b` for streamed chat completions, and Deepgram Aura (`aura-asteria-en`) for synthesis. The Groq adapter uses the OpenAI SDK against Groq's endpoint. |
+| Local engines | A FastAPI service runs Faster-Whisper `small.en` on CUDA in FP16. A separate llama.cpp server provides OpenAI-compatible chat completions. The Docker Compose configuration runs CPU Kokoro TTS with the `af_heart` voice. |
+| Document tooling | A separate PDF ingestion script and retrieval worker use Transformers.js embeddings. See [Document ingestion and retrieval](#document-ingestion-and-retrieval). |
 
-AeroVoiceAI is a high-performance conversational AI system built with a **Dual-Engine Architecture**:
+`ENGINE_MODE=LOCAL` selects all three local engines. An unset value or any other value selects the cloud engines. Mode selection is server-wide, with no automatic fallback or per-user switch. The active transport is a direct WebSocket. LiveKit-related packages and some older WebRTC UI text remain in the frontend.
 
-- ☁️ **Cloud Engine** → Highly available, production-ready
-- 🏎️ **Local Engine** → Fully offline, GPU-optimized fallback
+### Voice data flow
 
-> The frontend remains completely unaware of which engine is active — seamless switching via `ENGINE_MODE`.
+1. **Capture.** The user clicks **Connect & Allow Mic**. The browser requests echo cancellation, noise suppression, and automatic gain control, then uses a `ScriptProcessorNode` to convert microphone samples to mono, 48 kHz, signed 16-bit PCM. It sends that audio as binary WebSocket messages.
+2. **Transcribe.** In cloud mode the STT adapter accumulates finalized Deepgram transcript fragments and emits a turn on `UtteranceEnd`. In local mode Node forwards PCM to the Python service, which buffers roughly two seconds of audio at a time, downsamples to 16 kHz with SciPy, and runs English transcription with voice activity detection. Each batch with nonempty text emits a turn.
+3. **Generate.** The orchestrator appends the transcript to that connection's in-memory conversation history, which starts with a system prompt for concise spoken replies. As the LLM streams text, the orchestrator collects the full reply and splits the text into chunks for TTS.
+4. **Speak.** The TTS adapter makes sequential requests for those text chunks and streams raw PCM back over the same WebSocket. The browser interprets the reply as mono, 24 kHz, signed 16-bit PCM and schedules each chunk for playback. After synthesis completes, the assistant's reply is saved to the connection's history.
 
----
+## Run the app
 
-## 🏗️ Architecture
+Node.js 24 is recommended for both projects. You'll also need npm and a browser with microphone access. Run the backend and frontend in separate terminals.
 
+### Cloud mode
 
-<img width="2816" height="1536" alt="AeroVoiceAI Architecture" src="https://github.com/user-attachments/assets/cd654254-bfcc-4cab-bad9-ed96f6a1bc87" />
+From the repository root, enter `backend` and install dependencies.
 
-
-
-
-### 🔁 Dual-Engine Strategy
-
-| Layer | ☁️ Cloud Engine ("Honda Civic") | 🏎️ Local Engine ("Ferrari") |
-|-------|--------------------------------|-----------------------------|
-| **Transport** | LiveKit Cloud (WebRTC) | Local LiveKit (Docker CPU) |
-| **STT (Ear)** | Deepgram Nova-3 | Faster-Whisper `base.en` |
-| **LLM (Brain)** | Groq (Llama-3-8B) | Qwen-3-1.7B (`llama.cpp`) |
-| **TTS (Voice)** | ElevenLabs Turbo v2.5 | Kokoro TTS |
-| **Memory (RAG)** | Transformers.js (CPU Worker) | Transformers.js (CPU Worker) |
-
----
-
-## 🧠 Engineering Highlights
-
-### 🚀 Performance & System Design
-
-- **Hybrid Transport + Edge VAD**
-  - WebRTC handled in cloud via LiveKit
-  - Noise cancellation runs in-browser (WASM)
-
-- **"Diet RAG" Worker Thread**
-  - Offloads embeddings + cosine similarity
-  - Prevents blocking Node.js event loop
-
-- **Audio Decimation Pipeline**
-  - `48kHz → 16kHz` using `scipy.signal.decimate`
-  - Eliminates STT hallucinations
-
-- **Streaming Token Interceptor ("Water Meter")**
-  - Captures LLM output during streaming
-  - Prevents context poisoning loops
-
----
-
-## 🚀 Getting Started
-
-### ☁️ Cloud Engine (Production Mode)
-
-#### 🔧 Backend Setup
-
-```bash
+```sh
 cd backend
-npm install
+npm ci
 ```
 
-Create `.env`:
+Create `backend/.env` with your Deepgram and Groq credentials.
 
-```env
+```dotenv
 ENGINE_MODE=CLOUD
-LIVEKIT_API_KEY=your_key
-LIVEKIT_API_SECRET=your_secret
-LIVEKIT_URL=wss://your-project.livekit.cloud
-
-DEEPGRAM_API_KEY=your_key
-GROQ_API_KEY=your_key
-ELEVENLABS_API_KEY=your_key
+DEEPGRAM_API_KEY=your_deepgram_key
+GROQ_API_KEY=your_groq_key
+PORT=3001
 ```
 
-Run:
+From `backend`, run `npm start`. The start script launches both TypeScript files through `tsx`, but `src/server.ts` is the process that listens for requests and attaches the orchestrator. To check the listener, visit [http://localhost:3001/api/health](http://localhost:3001/api/health). It returns `Server is awake!` without checking provider readiness.
 
-```bash
-npm run dev
-```
+### Frontend for either mode
 
-#### 🎨 Frontend Setup
+From the repository root, enter `frontend` and install dependencies.
 
-```bash
+```sh
 cd frontend
-npm install
+npm ci
 ```
 
-Create `.env.local`:
+Create `frontend/.env.local` if the backend URL differs from the default shown below.
 
-```env
-NEXT_PUBLIC_LIVEKIT_URL=wss://your-project.livekit.cloud
+```dotenv
 NEXT_PUBLIC_BACKEND_URL=http://localhost:3001
 ```
 
-Run:
+Run `npm run dev` in `frontend`, open [http://localhost:3000](http://localhost:3000), and choose **Connect & Allow Mic**. The browser converts an `http://` backend URL to `ws://`, or `https://` to `wss://`. For access outside localhost, use HTTPS for the frontend and a reachable WSS endpoint for the backend.
 
-```bash
-npm run dev
+### Local mode
+
+Install the backend and frontend dependencies as above. Local mode requires a Python environment compatible with Faster-Whisper, an NVIDIA GPU with compatible CUDA and cuDNN libraries available to CTranslate2, Docker Compose, and a separately obtained llama.cpp server binary and compatible GGUF chat model. Initial dependency, image, and model downloads may require internet access. Start these services on the same host as the Node backend, which uses fixed loopback URLs.
+
+1. **Kokoro TTS on port 5050.** From `backend`, run `docker compose up -d kokoro-tts`. The Compose file maps port 5050 to the container's port 8880. The adapter calls `http://127.0.0.1:5050/v1/audio/speech` and requests raw PCM.
+2. **llama.cpp on port 8080.** With the binary on your path, run `llama-server -m path/to/model.gguf --host 127.0.0.1 --port 8080`. The adapter uses `http://127.0.0.1:8080/v1`. Choose the model when launching the server.
+3. **Faster-Whisper on port 8000.** From `python-backend`, create and activate a virtual environment, install the service dependencies, and run Uvicorn.
+
+   ```sh
+   python -m venv .venv
+   ```
+
+   On Windows PowerShell activate it with `.\.venv\Scripts\Activate.ps1`. On Linux use `source .venv/bin/activate`.
+
+   ```sh
+   python -m pip install fastapi "uvicorn[standard]" faster-whisper numpy scipy
+   python -m uvicorn whisper_server:app --host 127.0.0.1 --port 8000
+   ```
+
+   The service loads `small.en` at startup and exposes `ws://127.0.0.1:8000/listen`. The code hardcodes CUDA and FP16.
+4. **Node backend.** Set `ENGINE_MODE=LOCAL` in `backend/.env` and retain `PORT=3001` if using the default frontend URL. Start it with `npm start` from `backend` and use the same frontend setup.
+
+## Document ingestion and retrieval
+
+The repository includes `backend/knowledge_base.pdf` and a precomputed `backend/local_vectors.json`. The live voice pipeline does not start the retrieval worker, query PostgreSQL, or add document excerpts to the LLM prompt. Both voice modes can run without `DATABASE_URL`.
+
+- `backend/scripts/ingest.ts` extracts text with `unpdf`, splits it into chunks of about 500 characters, and uses `Xenova/all-MiniLM-L6-v2` via Transformers.js to generate normalized 384-dimensional embeddings. It inserts the chunks into PostgreSQL's `DocumentChunk` table via Prisma and then rewrites `local_vectors.json`.
+- `backend/src/pipeline/ragWorker.ts` implements a Node worker-thread message handler. It reads the JSON cache, embeds a text query with the same model, compares vectors using cosine similarity, and returns the best match and its score.
+
+To run ingestion separately, set `DATABASE_URL` in `backend/.env` for a PostgreSQL database that supports `pgvector`, with the `vector` extension available. From `backend`, prepare the schema and generate the Prisma client before running the script.
+
+```sh
+npx prisma db push
+npx prisma generate
+npx tsx scripts/ingest.ts
 ```
 
-👉 Open: `http://localhost:3000`
+The ingestion script may fetch the embedding model on first use. Each run inserts new rows and overwrites the JSON cache after the inserts complete. Re-running it against the same database can create duplicate chunks.
 
----
+## Current limitations
 
-### 🏎️ Local Engine (Offline Mode)
+- The orchestrator handles one response pipeline at a time per connection and drops turns received while that pipeline is busy. It does not interrupt synthesis or cancel audio already queued in the browser.
+- Local recognition uses fixed-size batches, so a long utterance can span multiple turns. The browser uses the deprecated `ScriptProcessorNode` API.
+- The interface shows connection status and offers disconnect and mute controls. The audio callback captures the mute state from connection time, so changing the button state does not reliably stop microphone transmission. The backend logs transcripts in both modes and text sent for synthesis in local mode. The frontend has no transcript view.
+- Conversation history grows for the lifetime of a connection and is discarded on disconnect. There is no persistence, application-level authentication, or rate limiting on the WebSocket.
+- Cloud mode sends microphone audio to Deepgram, conversation text to Groq, and reply text to Deepgram for synthesis. Local mode depends on the configured hardware and local services. The project specifies no measured latency or VRAM targets.
 
-> ⚠️ Requires 4 terminals
+## Roadmap
 
-#### 1️⃣ Start Infrastructure (CPU)
-
-```bash
-cd backend
-docker compose up -d
-```
-
-#### 2️⃣ Start LLM (GPU)
-
-```bash
-cd models
-.\llama-server.exe -m qwen-3-1.7b.Q4_K_M.gguf -ngl 99 -c 2048 --port 8080
-```
-
-#### 3️⃣ Start STT (GPU)
-
-```bash
-cd python-backend
-
-python -m venv venv
-.\venv\Scripts\activate
-
-pip install fastapi uvicorn websockets faster-whisper numpy
-
-uvicorn whisper_server:app --port 8000
-```
-
-#### 4️⃣ Configure Backend
-
-```env
-ENGINE_MODE=LOCAL
-LIVEKIT_API_KEY=devkey
-LIVEKIT_API_SECRET=secret
-LIVEKIT_URL=ws://127.0.0.1:7880
-```
-
-#### 5️⃣ Update Frontend
-
-```env
-NEXT_PUBLIC_LIVEKIT_URL=ws://127.0.0.1:7880
-NEXT_PUBLIC_BACKEND_URL=http://localhost:3001
-```
-
-#### ▶️ Start App
-
-Same as cloud:
-
-```bash
-npm run dev
-```
-
----
-
-## 🗺️ Future Work & Roadmap 
-
-- [ ] **True Barge-in (Interruptions)**
-  - AbortController-based LLM stream cancel
-  - Instant voice interruption handling
-
-- [ ] **Live Terminal UI**
-  - Stream tokens via LiveKit Data Channels
-  - Real-time debugging + transparency
-
-- [ ] **Agentic Tool Calling**
-  - Function calling (DB, APIs, calendar)
-
-- [ ] **Dynamic Endpointing**
-  - Context-aware VAD silence thresholds
-
----
-
-## 🧩 Tech Stack
-
-| Layer | Technologies |
-|-------|-------------|
-| **Frontend** | Next.js, WebRTC |
-| **Backend** | Node.js, TypeScript |
-| **Streaming** | LiveKit |
-| **LLM** | Groq / llama.cpp |
-| **STT** | Deepgram / Faster-Whisper |
-| **TTS** | ElevenLabs / Kokoro |
-| **RAG** | Transformers.js |
-
----
-
-## ⚡ Key Idea
-
-> Decouple real-time transport from AI processing pipelines  
-> → Achieve **low latency** + **high reliability** + **offline fallback**
-
----
-
-## 📌 Notes
-
-- Designed for real-time voice agents
-- Optimized for low VRAM environments (4GB GPU)
-- Built with production + demo modes in mind
+- Barge-in with generation cancellation and interruption of queued playback.
+- A live transcript and token display in the browser.
+- Tool and function calling for external systems.
+- Dynamic endpointing that adjusts to the conversation.
