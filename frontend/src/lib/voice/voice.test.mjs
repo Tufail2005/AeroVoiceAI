@@ -15,7 +15,10 @@ const {
   AUDIO_FRAMING,
   PCM_FRAME_BYTES,
   PCM_FRAME_SAMPLES,
+  SESSION_READY_TIMEOUT_MS,
+  WS_HANDSHAKE_TIMEOUT_MS,
   applyTranscriptEvent,
+  createConnectionLifecycle,
   mapErrorCodeToMessage,
   markTranscriptInterrupted,
   normalizeWebSocketUrl,
@@ -541,4 +544,123 @@ test("PCMPlaybackManager sends playback_completed ack once after last node ends 
   assert.ok(res.scheduledDurationSecondsBeforeClear > 0);
   manager.markGenerationEndReceived(2);
   assert.deepEqual(acks, [1]);
+});
+
+function createFakeTimers() {
+  let nextId = 1;
+  const tasks = new Map();
+  return {
+    setTimeout(cb, ms) {
+      const id = nextId++;
+      tasks.set(id, { cb, ms, cleared: false });
+      return id;
+    },
+    clearTimeout(id) {
+      const t = tasks.get(id);
+      if (t) t.cleared = true;
+    },
+    fireAll(predicate = () => true) {
+      for (const [id, t] of [...tasks.entries()]) {
+        if (!t.cleared && predicate(t.ms)) {
+          tasks.delete(id);
+          t.cb();
+        }
+      }
+    },
+    pendingCount() {
+      let count = 0;
+      for (const t of tasks.values()) {
+        if (!t.cleared) count += 1;
+      }
+      return count;
+    },
+    tasks,
+  };
+}
+
+test("connection lifecycle enforces separate handshake and session_ready timeouts", () => {
+  assert.equal(WS_HANDSHAKE_TIMEOUT_MS, 60_000);
+  assert.equal(SESSION_READY_TIMEOUT_MS, 30_000);
+
+  // 1. Handshake timeout
+  const t1 = createFakeTimers();
+  const states1 = [];
+  const timeouts1 = [];
+  const lc1 = createConnectionLifecycle(t1, {
+    onStateChange: (s) => states1.push(s),
+    onTimeout: (phase) => timeouts1.push(phase),
+  });
+  const a1 = lc1.beginHandshake();
+  assert.equal(lc1.state, "connecting");
+  t1.fireAll((ms) => ms === 60_000);
+  assert.deepEqual(timeouts1, ["handshake"]);
+  assert.equal(lc1.state, "error");
+  // Late onopen after timeout must be ignored.
+  assert.equal(lc1.handleSocketOpen(a1), false);
+  assert.equal(lc1.state, "error");
+
+  // 2. Session initialization timeout after socket.onopen
+  const t2 = createFakeTimers();
+  const timeouts2 = [];
+  const lc2 = createConnectionLifecycle(t2, {
+    onStateChange: () => {},
+    onTimeout: (phase) => timeouts2.push(phase),
+  });
+  const a2 = lc2.beginHandshake();
+  assert.equal(lc2.handleSocketOpen(a2), true);
+  assert.equal(lc2.state, "initializing");
+  // Handshake timer cleared; only session_ready timer pending.
+  assert.equal(t2.pendingCount(), 1);
+  t2.fireAll((ms) => ms === 30_000);
+  assert.deepEqual(timeouts2, ["session_ready"]);
+  assert.equal(lc2.state, "error");
+  // Late session_ready after timeout must not revive session.
+  assert.equal(lc2.handleSessionReady(a2), false);
+  assert.equal(lc2.state, "error");
+});
+
+test("connection lifecycle handles slow init, disconnect during init, stale timers, and reconnect", () => {
+  const t = createFakeTimers();
+  const timeouts = [];
+  const lc = createConnectionLifecycle(t, {
+    onStateChange: () => {},
+    onTimeout: (phase) => timeouts.push(phase),
+  });
+
+  // 3. Disconnect during initialization clears timer and blocks late callbacks.
+  const a1 = lc.beginHandshake();
+  assert.equal(lc.handleSocketOpen(a1), true);
+  assert.equal(lc.state, "initializing");
+  lc.cancel("idle");
+  assert.equal(t.pendingCount(), 0);
+  assert.equal(lc.handleSessionReady(a1), false);
+  assert.equal(lc.state, "idle");
+
+  // 4. Stale timer from timed-out attempt cannot terminate a newer reconnect.
+  const a2 = lc.beginHandshake();
+  const oldHandshakeCb = [...t.tasks.values()][0].cb;
+  t.fireAll((ms) => ms === 60_000);
+  assert.deepEqual(timeouts, ["handshake"]);
+  assert.equal(lc.state, "error");
+
+  // 5. Reconnect succeeds cleanly after timeout.
+  const a3 = lc.beginHandshake();
+  assert.ok(a3 > a2);
+  assert.equal(lc.handleSocketOpen(a3), true);
+  oldHandshakeCb(); // stale callback from a2 must be ignored
+  assert.equal(lc.state, "initializing");
+
+  // 6. Successful slow initialization clears session_ready timer.
+  assert.equal(lc.handleSessionReady(a3), true);
+  assert.equal(lc.state, "ready");
+  assert.equal(t.pendingCount(), 0);
+  assert.deepEqual(timeouts, ["handshake"]);
+
+  // 7. Repeated disconnect cleanup is idempotent and leaves zero timers.
+  lc.cancel("idle");
+  lc.cancel("idle");
+  assert.equal(lc.state, "idle");
+  assert.equal(t.pendingCount(), 0);
+  assert.equal(lc.isStale(a3), true);
+  assert.equal(lc.handleSessionReady(a3), false);
 });

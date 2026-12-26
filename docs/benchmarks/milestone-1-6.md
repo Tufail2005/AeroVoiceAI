@@ -1,5 +1,7 @@
 # Milestone 1.6 — Resource-Constrained Docker Benchmark & Reconnect Memory Stabilization
 
+> **Path note (Milestone 1.7):** During these benchmarks the FastAPI + Pipecat service lived at `cloud-backend/`. It was migrated to `backend/` in Milestone 1.7; historical measurements and commands below are preserved verbatim.
+
 ## Environment & Versions
 
 - **Host OS:** Windows (Docker Desktop `desktop-linux`, Cgroup v2, `cgroupfs`)

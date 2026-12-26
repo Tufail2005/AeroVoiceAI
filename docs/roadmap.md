@@ -25,17 +25,20 @@ AeroVoiceAI will let organizations configure voice agents with their own prompts
 - **Protect the budget.** Use available provider quotas, cap demo calls at three minutes, reject additional calls gracefully and keep credentials server-side. Show an unavailable message when quota runs out.
 - **Release priorities.** Tenant isolation, reliable interruptions and confirmed bookings take priority over Smart Turn experiments, additional voices and visual refinements.
 
-## 1. Cloud voice pipeline and hosting
+## 1. Cloud voice pipeline and hosting *(complete locally; Render validation pending)*
 
-- [ ] Start from a clean, up-to-date `main` and create `feature/cloud-platform`. Keep local Whisper, llama.cpp and Kokoro out of the new runtime. Leave the existing deployment intact.
-- [ ] Build the smallest browser → WebSocket → Deepgram STT → Groq → Deepgram TTS → browser loop. Use Nova-3 (`language=en`), GPT-OSS-20B (`reasoning_effort="low"`), and Aura (`aura-asteria-en`) for the English-only initial release. Use Python 3.12, uv, FastAPI, Pipecat, explicit serialization, and a single Uvicorn worker.
-- [ ] Agree on audio framing (16 kHz mono PCM16 LE mic input with browser-side resampling, 24 kHz mono PCM16 LE playback output, binary audio + JSON control events), WebSocket origin validation, and basic latency instrumentation. Reuse compatible browser code. Verify mute stops outbound audio. Close provider sockets on disconnect and trace any unexpected Deepgram reconnections by session ID.
-  - **1.3.1** Conversation correctness and generation correlation (prompt tuning, bounded incomplete-turn wait, per-session `turn_id`/`generation_id` ownership, ordered context history, corrected latency attribution, privacy-safe logging).
-  - **1.3.2** Basic interruption and playback cancellation.
-  - **1.3.3** Browser conversation validation.
+- [x] Start from a clean, up-to-date `main` and create `feature/cloud-platform`. Keep local Whisper, llama.cpp and Kokoro out of the new runtime. Leave the existing deployment intact.
+- [x] Build the smallest browser → WebSocket → Deepgram STT → Groq → Deepgram TTS → browser loop. Use Nova-3 (`language=en`), GPT-OSS-20B (`reasoning_effort="low"`), and Aura (`aura-asteria-en`) for the English-only initial release. Use Python 3.12, uv, FastAPI, Pipecat, explicit serialization, and a single Uvicorn worker.
+- [x] Agree on audio framing (16 kHz mono PCM16 LE mic input with browser-side resampling, 24 kHz mono PCM16 LE playback output, binary audio + JSON control events), WebSocket origin validation, and basic latency instrumentation. Reuse compatible browser code. Verify mute stops outbound audio. Close provider sockets on disconnect and trace any unexpected Deepgram reconnections by session ID.
+  - **1.3.1** Conversation correctness and generation correlation (prompt tuning, bounded incomplete-turn wait, per-session `turn_id`/`generation_id` ownership, ordered context history, corrected latency attribution, privacy-safe logging). *(Completed)*
+  - **1.3.2** Basic interruption and playback cancellation. *(Completed)*
+  - **1.3.3** Browser conversation validation. *(Completed)*
   - **1.4** Multilingual support — *Deferred to future development.*
-  - **1.5** Session lifecycle and failure resilience *(current implementation target)* — atomic concurrency limits, duration caps, sanitized provider error handling, idempotent cleanup, playback acknowledgement resilience, bounded backpressure, fault-injection tests, and repeated session validation.
-  - **1.6** Resource-constrained Docker benchmarking — test a five-minute call with the demo limit temporarily raised, then reconnect five times. Record peak memory, CPU, first audible reply and open provider sockets after disconnect. Run the same test on Node.js for comparison.
+  - **1.5** Session lifecycle and failure resilience — atomic concurrency limits, duration caps, sanitized provider error handling, idempotent cleanup, playback acknowledgement resilience, bounded backpressure, fault-injection tests, and repeated session validation. *(Completed)*
+  - **1.6** Resource-constrained Docker benchmarking — five-minute call, 30/50-cycle VAD-on vs VAD-off memory isolation, shared stateless Silero ONNX session fix, 5 live reconnects, and Node.js comparison. *(Completed — see [docs/benchmarks/milestone-1-6.md](benchmarks/milestone-1-6.md))*
+  - **1.7** Backend migration, cold-start reliability and repository consolidation *(Completed locally)* — checkpoint commit, legacy archive, `cloud-backend/` → `backend/` migration, Pipecat version pin, separate handshake/`session_ready` timeouts (unified via `createConnectionLifecycle()`), startup prewarm evaluation, and documentation update.
+
+> **Next target:** Milestone 2 (Organization isolation and agent configuration). Actual Render Free deployment validation remains pending.
 
 For a local approximation of the target limits, run the built image with the following settings. Keep the environment file out of Git.
 

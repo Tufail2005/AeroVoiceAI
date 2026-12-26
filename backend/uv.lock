@@ -23,7 +23,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
-    { name = "pipecat-ai", extras = ["websocket", "deepgram", "groq"], specifier = ">=1.19.0,<2.0.0" },
+    { name = "pipecat-ai", extras = ["websocket", "deepgram", "groq"], specifier = "==1.19.0" },
     { name = "pydantic-settings", specifier = ">=2.7" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.34" },
 ]

@@ -10,8 +10,8 @@ import {
   AUDIO_FRAMING,
   GRACEFUL_DISCONNECT_TIMEOUT_MS,
   MAX_WS_BUFFERED_BYTES,
-  WS_CONNECT_TIMEOUT_MS,
   applyTranscriptEvent,
+  createConnectionLifecycle,
   devLog,
   mapErrorCodeToMessage,
   markTranscriptInterrupted,
@@ -67,9 +67,16 @@ export function useVoiceSession(): VoiceSessionState {
   const connectionStateRef = useRef<ConnectionState>("idle");
   const isMutedRef = useRef(false);
   const isReadyToStreamRef = useRef(false);
-  const sessionTokenRef = useRef(0);
   const activeSessionIdRef = useRef<string | null>(null);
   const cleanupRunningRef = useRef(false);
+  const releaseResourcesRef = useRef<
+    | ((options?: {
+        nextState?: ConnectionState;
+        error?: string | null;
+        preserveError?: boolean;
+      }) => void)
+    | null
+  >(null);
 
   const socketRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -79,13 +86,37 @@ export function useVoiceSession(): VoiceSessionState {
   const sinkGainRef = useRef<GainNode | null>(null);
   const playbackRef = useRef<PCMPlaybackManager | null>(null);
 
-  const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const disconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
   const durationIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
     null,
   );
+
+  // Single authoritative connection timeout & token-scoping controller.
+  const lifecycleRef = useRef<ReturnType<
+    typeof createConnectionLifecycle<ReturnType<typeof setTimeout>>
+  > | null>(null);
+  if (!lifecycleRef.current) {
+    lifecycleRef.current = createConnectionLifecycle(
+      {
+        setTimeout: (cb, ms) => setTimeout(cb, ms),
+        clearTimeout: (handle) => clearTimeout(handle),
+      },
+      {
+        onStateChange: (next) => {
+          connectionStateRef.current = next;
+          setConnectionState(next);
+        },
+        onTimeout: (_phase, message) => {
+          releaseResourcesRef.current?.({
+            nextState: "error",
+            error: message,
+          });
+        },
+      },
+    );
+  }
 
   // Client-side instrumentation (performance.now() only).
   const timingsRef = useRef<{
@@ -110,10 +141,7 @@ export function useVoiceSession(): VoiceSessionState {
   }, []);
 
   const clearTimers = useCallback(() => {
-    if (connectTimeoutRef.current !== null) {
-      clearTimeout(connectTimeoutRef.current);
-      connectTimeoutRef.current = null;
-    }
+    lifecycleRef.current?.clearTimers();
     if (disconnectTimeoutRef.current !== null) {
       clearTimeout(disconnectTimeoutRef.current);
       disconnectTimeoutRef.current = null;
@@ -138,7 +166,7 @@ export function useVoiceSession(): VoiceSessionState {
         isReadyToStreamRef.current = false;
 
         // Invalidate any in-flight callbacks from this session.
-        sessionTokenRef.current += 1;
+        lifecycleRef.current?.cancel(options?.nextState);
         activeSessionIdRef.current = null;
 
         playbackRef.current?.setSession(null);
@@ -222,10 +250,6 @@ export function useVoiceSession(): VoiceSessionState {
           setErrorMessage(null);
         }
 
-        if (options?.nextState) {
-          setStateSafe(options.nextState);
-        }
-
         const disconnectRequestedAt = timingsRef.current.disconnectRequestedAt;
         if (disconnectRequestedAt !== null) {
           devLog("disconnect_completed", {
@@ -241,8 +265,10 @@ export function useVoiceSession(): VoiceSessionState {
         cleanupRunningRef.current = false;
       }
     },
-    [clearTimers, setStateSafe],
+    [clearTimers],
   );
+
+  releaseResourcesRef.current = releaseResources;
 
   const disconnect = useCallback(() => {
     const current = connectionStateRef.current;
@@ -251,7 +277,8 @@ export function useVoiceSession(): VoiceSessionState {
     timingsRef.current.disconnectRequestedAt = performance.now();
     devLog("disconnect_requested", { state: current });
 
-    // Immediately stop outbound microphone PCM.
+    // Immediately stop outbound microphone PCM and pending handshake/init timers.
+    lifecycleRef.current?.clearTimers();
     isReadyToStreamRef.current = false;
     workletNodeRef.current?.port.postMessage({ type: "set_muted", muted: true });
     playbackRef.current?.clearPlayback();
@@ -296,6 +323,7 @@ export function useVoiceSession(): VoiceSessionState {
     if (
       current === "requesting_microphone" ||
       current === "connecting" ||
+      current === "initializing" ||
       current === "ready" ||
       current === "closing"
     ) {
@@ -337,9 +365,10 @@ export function useVoiceSession(): VoiceSessionState {
       return;
     }
 
-    const token = sessionTokenRef.current + 1;
-    sessionTokenRef.current = token;
-    const isStale = () => sessionTokenRef.current !== token;
+    const lifecycle = lifecycleRef.current!;
+    lifecycle.cancel("requesting_microphone");
+    let activeToken = lifecycle.token;
+    const isStale = () => lifecycle.isStale(activeToken);
 
     timingsRef.current = {
       connectClickedAt: performance.now(),
@@ -356,7 +385,6 @@ export function useVoiceSession(): VoiceSessionState {
     setIsProcessing(false);
     setIsSpeaking(false);
     setSessionId(null);
-    setStateSafe("requesting_microphone");
     devLog("connect_clicked", { wsUrl });
 
     let stream: MediaStream;
@@ -495,7 +523,7 @@ export function useVoiceSession(): VoiceSessionState {
       channelCount: trackSettings.channelCount ?? null,
     });
 
-    setStateSafe("connecting");
+    activeToken = lifecycle.beginHandshake();
 
     let socket: WebSocket;
     try {
@@ -510,17 +538,6 @@ export function useVoiceSession(): VoiceSessionState {
 
     socket.binaryType = "arraybuffer";
     socketRef.current = socket;
-
-    connectTimeoutRef.current = setTimeout(() => {
-      if (isStale()) return;
-      if (connectionStateRef.current === "connecting") {
-        releaseResources({
-          nextState: "error",
-          error:
-            "Connection timed out while waiting for the voice server. Please try again.",
-        });
-      }
-    }, WS_CONNECT_TIMEOUT_MS);
 
     workletNode.port.onmessage = (event: MessageEvent) => {
       if (isStale()) return;
@@ -561,7 +578,7 @@ export function useVoiceSession(): VoiceSessionState {
     let receivedTerminalError = false;
 
     socket.onopen = () => {
-      if (isStale()) return;
+      if (!lifecycle.handleSocketOpen(activeToken)) return;
       devLog("ws_opened", {
         elapsedSinceClickMs:
           timingsRef.current.connectClickedAt !== null
@@ -632,15 +649,13 @@ export function useVoiceSession(): VoiceSessionState {
             });
             break;
           }
-          if (connectTimeoutRef.current !== null) {
-            clearTimeout(connectTimeoutRef.current);
-            connectTimeoutRef.current = null;
+          if (!lifecycle.handleSessionReady(activeToken)) {
+            break;
           }
           activeSessionIdRef.current = parsed.session_id;
           playbackRef.current?.setSession(parsed.session_id);
           isReadyToStreamRef.current = true;
           setSessionId(parsed.session_id);
-          setStateSafe("ready");
 
           const startedAt = Date.now();
           durationIntervalRef.current = setInterval(() => {

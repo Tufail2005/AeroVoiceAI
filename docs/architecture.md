@@ -4,7 +4,7 @@ This document defines the target architecture for upgrading AeroVoiceAI from a s
 
 For milestone scope and acceptance criteria, see [docs/roadmap.md](docs/roadmap.md).
 
-> **Status legend:** Throughout this document, **Existing** describes code currently in the repository (`frontend/`, `backend/`, `python-backend/`), and **Planned** describes the target implementation in `cloud-backend/` and future milestones.
+> **Status legend:** Throughout this document, **Implemented** describes code currently active in `frontend/` and `backend/` (FastAPI + Pipecat, migrated from `cloud-backend/` in Milestone 1.7), and **Planned** describes future milestones. Legacy Node.js and Faster-Whisper directories remain preserved on `main` and in an external backup archive.
 
 ---
 
@@ -13,8 +13,8 @@ For milestone scope and acceptance criteria, see [docs/roadmap.md](docs/roadmap.
 | Layer | Existing (legacy) | Planned (target) |
 | --- | --- | --- |
 | Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS 4 (`frontend/`) | Reuse existing Next.js app on Vercel; add Auth, Agents, Playground, and Sessions views |
-| Backend runtime | Node.js, Express 5, `ws` (`backend/`) | Python 3.12, `uv`, FastAPI, single Uvicorn worker (`cloud-backend/`) on Render Free |
-| Local mode | Faster-Whisper (`python-backend/`), llama.cpp, Kokoro TTS | **Removed from target runtime** (preserved in repo until Milestone 1 passes) |
+| Backend runtime | Node.js, Express 5, `ws` (archived in M1.7) | Python 3.12, `uv`, FastAPI, single Uvicorn worker (`backend/`) on Render Free |
+| Local mode | Faster-Whisper, llama.cpp, Kokoro TTS (archived in M1.7) | **Removed from active runtime** |
 | Voice orchestration | Custom Node.js `EventEmitter` pipeline | Open-source Pipecat (`pipecat-ai[websocket,deepgram,groq]`, optional `[silero]`) |
 | Transport | Raw bidirectional WebSocket (48 kHz in / 24 kHz out Int16 PCM) | Bidirectional WebSocket (`FastAPIWebsocketTransport`) with agreed framing & control events |
 | STT | Deepgram Nova-3 (`en-IN`) | Deepgram Nova-3 (`language=en`) |
@@ -37,7 +37,7 @@ flowchart LR
         AuthClient["Supabase Auth Client"]
     end
 
-    subgraph Backend["cloud-backend (FastAPI + Pipecat on Render Free)"]
+    subgraph Backend["backend (FastAPI + Pipecat on Render Free)"]
         WS["WebSocket Endpoint (/ws)"]
         Guard["Auth + Session Gate (max 1 active)"]
         Pipeline["Pipecat Pipeline"]
@@ -78,26 +78,26 @@ flowchart LR
 
 ## 3. Repository structure
 
-### Existing structure (preserved through Milestone 1)
+### Active structure (Milestone 1)
 
 ```text
 AeroVoiceAI/
 ├── AGENTS.md                       # Project-wide agent & contributor instructions
-├── README.md                       # Current (legacy) architecture documentation
+├── README.md                       # Current FastAPI + Pipecat documentation
 ├── .gitignore
 ├── docs/
-│   ├── AeroVoiceAI-Roadmap.md      # Agreed milestone roadmap (source of truth)
-│   └── architecture.md             # This document
-├── frontend/                       # Existing Next.js 16 + TypeScript app
-├── backend/                        # Legacy Node.js/Express/ws backend (preserve until M1 passes)
-├── python-backend/                 # Legacy local Faster-Whisper server (preserve until M1 passes)
-└── cloud-backend/                  # New FastAPI + Pipecat backend (currently .env & .env.example)
+│   ├── roadmap.md                  # Agreed milestone roadmap (source of truth)
+│   ├── architecture.md             # This document
+│   └── benchmarks/
+│       └── milestone-1-6.md        # Resource-constrained Docker benchmark report
+├── frontend/                       # Next.js 16 + TypeScript app
+└── backend/                        # Active FastAPI + Pipecat backend (migrated from cloud-backend/ in M1.7)
 ```
 
-### Planned `cloud-backend/` structure (built incrementally by milestone)
+### `backend/` structure (expanded incrementally by milestone)
 
 ```text
-cloud-backend/
+backend/
 ├── pyproject.toml                  # uv-managed Python 3.12 dependencies
 ├── uv.lock
 ├── Dockerfile                      # Slim Python 3.12 image for Render Free & local 512 MB bench
@@ -176,8 +176,8 @@ sequenceDiagram
 
 ## 6. Interruption and turn detection strategy
 
-- **Milestone 1 (baseline, explicit non-neural turn detection):** Use explicit non-neural turn detection configuration (Deepgram STT endpointing + `utterance_end_ms`) to finalize turns; `ENABLE_INTERRUPTION=false`, `ENABLE_VAD=false`, and `ENABLE_SMART_TURN=false` by default while measuring container RAM/CPU.
-- **Feasibility gate before backend selection:** Benchmark Silero VAD resource usage inside the 512 MB / 0.1 CPU container before finalizing backend selection.
+- **Milestone 1 (implemented locally):** Supports Deepgram STT endpointing and optional server-side Silero VAD (`ENABLE_VAD`, using a shared stateless ONNX `InferenceSession` with isolated per-session mutable state), generation-owned audio framing, and immediate browser playback cancellation on barge-in (`ENABLE_INTERRUPTION=true`). `ENABLE_SMART_TURN` remains `false`.
+- **Feasibility gate (passed in Milestone 1.6):** Silero VAD resource usage was benchmarked inside the 512 MiB / 0.1 vCPU Docker container and met the `< 450 MiB` ceiling with shared ONNX session reuse. Actual Render deployment validation remains pending.
 - **Milestone 4 (full barge-in & VAD):**
   - Gate `SileroVADAnalyzer` behind `ENABLE_VAD`. Measure RAM/CPU overhead inside the 512 MB / 0.1 CPU container.
   - Assign monotonic `turn_id` to every user/assistant turn.
@@ -348,7 +348,7 @@ erDiagram
 
 ## 12. Migration and rollback strategy
 
-1. **Preserve legacy baseline:** Leave `backend/`, `python-backend/`, and the existing deployment untouched on `main` while building `cloud-backend/` on `feature/cloud-platform`.
-2. **Benchmark gate (Milestone 1):** Run `cloud-backend` inside Docker with `--memory=512m --memory-swap=512m --cpus=0.1`. Verify peak RAM < 450 MB, stable English conversations, and zero leaking sockets across 5 reconnects.
-3. **Fallback option:** If Pipecat exceeds the 512 MB / 0.1 CPU budget on Render Free, retain the Node.js cloud orchestrator (`backend/`) after fixing its socket leaks, turn-dropping, and `start` script issues, and run only one deployed backend.
+1. **Preserve legacy baseline:** Legacy Node.js and Faster-Whisper directories remain preserved on `main` and in an external backup archive. The active FastAPI + Pipecat backend lives at `backend/` on `feature/cloud-platform`.
+2. **Benchmark gate (Milestone 1.6 — passed locally):** Benchmarked inside Docker with `--memory=512m --memory-swap=512m --cpus=0.1`. Verified peak RAM `< 130 MiB`, stable English conversations, shared stateless Silero ONNX session (`+0.043 MiB/cycle` over 50 mocked cycles), and zero leaking sockets across 5 live reconnects. See [docs/benchmarks/milestone-1-6.md](benchmarks/milestone-1-6.md). Actual Render deployment validation remains pending.
+3. **Fallback option:** If Pipecat exceeds the 512 MB / 0.1 CPU budget on Render Free during deployment validation, restore the legacy Node.js cloud orchestrator from `main`/external backup after fixing its socket leaks and run only one deployed backend.
 4. **Rollback:** If a production deployment on `feature/cloud-platform` regresses, revert Render/Vercel to the previous known-good deployment/commit on `main`. Database migrations are additive and forward-compatible where possible.

@@ -8,16 +8,128 @@ export const PCM_FRAME_BYTES = PCM_FRAME_SAMPLES * 2; // 640 bytes (PCM16 LE mon
 
 // Bounded outbound backpressure policy (~1 second of 20 ms PCM frames).
 export const MAX_WS_BUFFERED_BYTES = PCM_FRAME_BYTES * 50; // 32,000 bytes
-export const WS_CONNECT_TIMEOUT_MS = 10_000;
+// Separate cold-start deadlines: handshake allows Render Free spin-up,
+// session_ready allows first-call Python/Pipecat/Silero initialization.
+export const WS_HANDSHAKE_TIMEOUT_MS = 60_000;
+export const SESSION_READY_TIMEOUT_MS = 30_000;
 export const GRACEFUL_DISCONNECT_TIMEOUT_MS = 2_000;
 
 export type ConnectionState =
   | "idle"
   | "requesting_microphone"
   | "connecting"
+  | "initializing"
   | "ready"
   | "closing"
   | "error";
+
+export interface TimerAdapter<T = ReturnType<typeof setTimeout>> {
+  setTimeout: (cb: () => void, ms: number) => T;
+  clearTimeout: (handle: T) => void;
+}
+
+/**
+ * Token-scoped connection deadline controller shared by useVoiceSession and tests.
+ * Prevents stale timers or late callbacks from terminating or reviving a session.
+ */
+export function createConnectionLifecycle<T = ReturnType<typeof setTimeout>>(
+  timers: TimerAdapter<T>,
+  callbacks: {
+    onStateChange: (next: ConnectionState) => void;
+    onTimeout: (phase: "handshake" | "session_ready", message: string) => void;
+  },
+  options?: {
+    handshakeTimeoutMs?: number;
+    sessionReadyTimeoutMs?: number;
+  },
+) {
+  const handshakeMs = options?.handshakeTimeoutMs ?? WS_HANDSHAKE_TIMEOUT_MS;
+  const readyMs = options?.sessionReadyTimeoutMs ?? SESSION_READY_TIMEOUT_MS;
+  let token = 0;
+  let state: ConnectionState = "idle";
+  let handshakeTimer: T | null = null;
+  let readyTimer: T | null = null;
+
+  const clearTimers = () => {
+    if (handshakeTimer !== null) {
+      timers.clearTimeout(handshakeTimer);
+      handshakeTimer = null;
+    }
+    if (readyTimer !== null) {
+      timers.clearTimeout(readyTimer);
+      readyTimer = null;
+    }
+  };
+
+  const setState = (next: ConnectionState) => {
+    state = next;
+    callbacks.onStateChange(next);
+  };
+
+  return {
+    get state() {
+      return state;
+    },
+    get token() {
+      return token;
+    },
+    isStale(expectedToken: number) {
+      return expectedToken !== token;
+    },
+    beginHandshake(): number {
+      clearTimers();
+      token += 1;
+      const attempt = token;
+      setState("connecting");
+      handshakeTimer = timers.setTimeout(() => {
+        if (attempt !== token || state !== "connecting") return;
+        clearTimers();
+        token += 1;
+        setState("error");
+        callbacks.onTimeout(
+          "handshake",
+          "Connection timed out while waiting for the voice server. Please try again.",
+        );
+      }, handshakeMs);
+      return attempt;
+    },
+    handleSocketOpen(attempt: number): boolean {
+      if (attempt !== token || state !== "connecting") return false;
+      if (handshakeTimer !== null) {
+        timers.clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
+      setState("initializing");
+      readyTimer = timers.setTimeout(() => {
+        if (attempt !== token || state !== "initializing") return;
+        clearTimers();
+        token += 1;
+        setState("error");
+        callbacks.onTimeout(
+          "session_ready",
+          "The voice engine took too long to initialize. Please try again.",
+        );
+      }, readyMs);
+      return true;
+    },
+    handleSessionReady(attempt: number): boolean {
+      if (attempt !== token || (state !== "connecting" && state !== "initializing")) {
+        return false;
+      }
+      clearTimers();
+      setState("ready");
+      return true;
+    },
+    cancel(nextState?: ConnectionState) {
+      clearTimers();
+      token += 1;
+      if (nextState !== undefined) {
+        setState(nextState);
+      }
+    },
+    clearTimers,
+  };
+}
 
 export interface SessionReadyEvent {
   type: "session_ready";

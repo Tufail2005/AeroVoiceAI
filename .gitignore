@@ -55,7 +55,7 @@ yarn-error.log*
 *.dll
 
 # ----------------------------------------------------------------------------
-# Python (cloud-backend)
+# Python (backend)
 # ----------------------------------------------------------------------------
 __pycache__/
 *.py[cod]
@@ -66,9 +66,9 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Generated test audio artifacts
-cloud-backend/.artifacts/audio/
-!cloud-backend/tests/fixtures/audio/*.wav
+# Generated test audio and benchmark artifacts
+backend/.artifacts/
+!backend/tests/fixtures/audio/*.wav
 
 # Temporary frontend voice test build output
 .voice-test-dist/

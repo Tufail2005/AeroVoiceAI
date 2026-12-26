@@ -138,7 +138,7 @@ async def run_smoke(args: argparse.Namespace) -> None:
                 pass
 
         read_task = asyncio.create_task(reader())
-        await asyncio.wait_for(session_ready.wait(), timeout=15)
+        await asyncio.wait_for(session_ready.wait(), timeout=args.ready_timeout)
         print("Health during:", check_health(args.health_url))
 
         sent_at = await send_utterance(ws, pcm1, args.trailing_silence)
@@ -189,6 +189,7 @@ def main() -> None:
     default_output = Path(__file__).resolve().parent.parent / ".artifacts" / "audio" / "reply_24k.wav"
     parser.add_argument("--output", default=str(default_output), help="Output WAV path")
     parser.add_argument("--trailing-silence", type=float, default=1.5)
+    parser.add_argument("--ready-timeout", type=float, default=45.0, help="Seconds to wait for session_ready")
     asyncio.run(run_smoke(parser.parse_args()))
 
 
