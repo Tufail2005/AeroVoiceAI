@@ -1,0 +1,1200 @@
+"""Lightweight structured latency metrics and per-session generation ownership.
+
+Tracks explicit ``turn_id`` (logical user turn) and ``generation_id`` (assistant
+response attempt) identities without global mutable state. Never logs raw audio,
+secrets, or full conversation transcripts.
+"""
+
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+logger = logging.getLogger(__name__)
+
+MAX_COMPLETED_RECORDS = 50
+MAX_PENDING_AUDIO_CHUNKS = 512
+
+GenerationState = Literal[
+    "pending",
+    "generating",
+    "synthesizing",
+    "transmitting",
+    "awaiting_playback_ack",
+    "completed",
+    "cancelled",
+    "interrupted",
+    "failed",
+]
+
+
+def _ms(start: float | None, end: float | None) -> float | None:
+    if start is None or end is None:
+        return None
+    if end < start:
+        return None
+    return round((end - start) * 1000.0, 2)
+
+
+@dataclass(slots=True)
+class GenerationRecord:
+    """Monotonic timestamps and ownership metadata for one assistant generation."""
+
+    session_id: str
+    turn_id: int
+    generation_id: int
+    state: GenerationState = "pending"
+    tts_context_id: str | None = None
+    user_message_ref: dict[str, Any] | None = None
+    assistant_text: str = ""
+    spoken_text: str = ""
+    final_transcript_at: float | None = None
+    turn_committed_at: float | None = None
+    llm_request_started_at: float | None = None
+    llm_first_token_at: float | None = None
+    llm_completed_at: float | None = None
+    tts_first_text_at: float | None = None
+    tts_first_audio_at: float | None = None
+    tts_completed_at: float | None = None
+    tts_ttfb_ms: float | None = None
+    audio_first_queued_at: float | None = None
+    audio_first_dequeued_at: float | None = None
+    first_audio_sent_at: float | None = None
+    audio_serialized_at: float | None = None
+    server_tx_completed_at: float | None = None
+    browser_playback_completed_at: float | None = None
+    completed_at: float | None = None
+    cancelled_at: float | None = None
+    interruption_reason: str | None = None
+    first_interim_during_assistant_at: float | None = None
+    stt_latency_status: str = "unavailable_no_vad"
+    end_to_end_status: str = "unavailable_no_speech_end_signal"
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state in ("completed", "cancelled", "interrupted", "failed")
+
+    @property
+    def is_cancelled_or_failed(self) -> bool:
+        return self.state in ("cancelled", "interrupted", "failed")
+
+    @property
+    def is_interruptible(self) -> bool:
+        """True while generating, synthesizing, transmitting, or awaiting browser playback ack."""
+        return not self.is_terminal
+
+    def summary(self) -> dict[str, object]:
+        """Compute measurable durations without attributing unverified events."""
+        tts_ttfb = (
+            self.tts_ttfb_ms
+            if self.tts_ttfb_ms is not None
+            else _ms(self.tts_first_text_at, self.tts_first_audio_at)
+        )
+        # First outbound audio must never precede first TTS audio receipt for this generation.
+        valid_first_audio_sent = (
+            self.first_audio_sent_at
+            if (
+                self.first_audio_sent_at is not None
+                and self.tts_first_audio_at is not None
+                and self.first_audio_sent_at >= self.tts_first_audio_at
+            )
+            else None
+        )
+        return {
+            "session_id": self.session_id,
+            "turn_id": self.turn_id,
+            "generation_id": self.generation_id,
+            "state": self.state,
+            "llm_ttft_ms": _ms(self.llm_request_started_at, self.llm_first_token_at),
+            "llm_duration_ms": _ms(self.llm_request_started_at, self.llm_completed_at),
+            "tts_ttfb_ms": tts_ttfb,
+            "tts_to_first_audio_sent_ms": _ms(self.tts_first_audio_at, valid_first_audio_sent),
+            "tts_to_queue_ms": _ms(self.tts_first_audio_at, self.audio_first_queued_at),
+            "queue_to_dequeue_ms": _ms(self.audio_first_queued_at, self.audio_first_dequeued_at),
+            "dequeue_to_serialize_ms": _ms(self.audio_first_dequeued_at, self.audio_serialized_at),
+            "serialize_to_sent_ms": _ms(self.audio_serialized_at, valid_first_audio_sent),
+            "tts_duration_ms": _ms(self.tts_first_text_at, self.tts_completed_at),
+            "server_tx_completed_ms": _ms(self.tts_first_audio_at, self.server_tx_completed_at),
+            "browser_playback_ms": _ms(valid_first_audio_sent, self.browser_playback_completed_at),
+            "final_transcript_to_first_audio_ms": _ms(
+                self.final_transcript_at, valid_first_audio_sent
+            ),
+            "turn_commit_to_first_audio_ms": _ms(
+                self.turn_committed_at, valid_first_audio_sent
+            ),
+            "turn_duration_ms": _ms(self.turn_committed_at, self.completed_at),
+            "stt_latency_status": self.stt_latency_status,
+            "end_to_end_status": self.end_to_end_status,
+        }
+
+
+# Backwards-compatible alias for any callers importing TurnMetrics.
+TurnMetrics = GenerationRecord
+
+TurnResolutionStatus = Literal[
+    "pending",
+    "generated",
+    "suppressed",
+    "cancelled",
+    "abandoned",
+]
+
+
+@dataclass(slots=True)
+class CommittedTurn:
+    """Explicit lifecycle record for a single committed user turn."""
+
+    turn_id: int
+    user_message_ref: dict[str, Any] | None = None
+    final_transcript_at: float | None = None
+    committed_at: float | None = None
+    status: TurnResolutionStatus = "pending"
+    resolution_reason: str | None = None
+
+
+@dataclass(slots=True)
+class SessionMetrics:
+    """Tracks lifecycle, explicit turn/generation ownership, and timing for one session."""
+
+    session_id: str
+    session_created_at: float = field(default_factory=time.perf_counter)
+    pipeline_built_at: float | None = None
+    session_ready_at: float | None = None
+    cleanup_started_at: float | None = None
+    cleanup_completed_at: float | None = None
+
+    _turn_counter: int = 0
+    _generation_counter: int = 0
+    _active_user_turn_id: int | None = None
+    _latest_committed_turn_id: int | None = None
+    _committed_turns: dict[int, CommittedTurn] = field(default_factory=dict)
+    _msg_id_to_turn_id: dict[int, int] = field(default_factory=dict)
+    _user_turn_timestamps: dict[int, tuple[float | None, float | None]] = field(
+        default_factory=dict
+    )
+    _generations: dict[int, GenerationRecord] = field(default_factory=dict)
+    _active_llm_gen_id: int | None = None
+    _active_tts_gen_id: int | None = None
+    _tts_context_to_gen: dict[str, int] = field(default_factory=dict)
+    _cancelled_tts_context_ids: set[str] = field(default_factory=set)
+    _pending_tts_slots: deque[tuple[int, bool]] = field(default_factory=deque)
+    _pending_audio_bytes: deque[list[int]] = field(default_factory=deque)
+    _stale_audio_summaries: dict[int, dict[str, Any]] = field(default_factory=dict)
+    _min_valid_generation_id: int = 1
+    stale_frames_rejected: int = 0
+    stale_text_rejected: int = 0
+    interrupted_count: int = 0
+    duplicate_interruptions_suppressed: int = 0
+    _completed_turns: deque[dict[str, object]] = field(
+        default_factory=lambda: deque(maxlen=MAX_COMPLETED_RECORDS)
+    )
+
+    @property
+    def completed_turns(self) -> list[dict[str, object]]:
+        return list(self._completed_turns)
+
+    @property
+    def current_turn(self) -> GenerationRecord | None:
+        """Return the latest active (non-terminal) generation, if any."""
+        for gen_id in (self._active_tts_gen_id, self._active_llm_gen_id):
+            if gen_id is not None:
+                rec = self._generations.get(gen_id)
+                if rec is not None and not rec.is_terminal:
+                    return rec
+        for rec in reversed(list(self._generations.values())):
+            if not rec.is_terminal:
+                return rec
+        return None
+
+    @property
+    def interruptible_generation(self) -> GenerationRecord | None:
+        """Return the latest generation still generating, transmitting, or playing on browser."""
+        for rec in reversed(list(self._generations.values())):
+            if rec.is_interruptible:
+                return rec
+        return None
+
+    def _log(
+        self,
+        event: str,
+        *,
+        turn_id: int | None = None,
+        generation_id: int | None = None,
+        duration_ms: float | None = None,
+        **extra: object,
+    ) -> None:
+        payload: dict[str, object] = {
+            "session_id": self.session_id,
+            "event": event,
+        }
+        if turn_id is not None:
+            payload["turn_id"] = turn_id
+        if generation_id is not None:
+            payload["generation_id"] = generation_id
+        if duration_ms is not None:
+            payload["duration_ms"] = duration_ms
+        payload.update(extra)
+        logger.info("voice_metric", extra=payload)
+
+    def log_event(
+        self,
+        event: str,
+        *,
+        turn_id: int | None = None,
+        generation_id: int | None = None,
+        duration_ms: float | None = None,
+        **extra: object,
+    ) -> None:
+        """Emit a structured privacy-safe session event log."""
+        self._log(
+            event,
+            turn_id=turn_id,
+            generation_id=generation_id,
+            duration_ms=duration_ms,
+            **extra,
+        )
+
+    def is_generation_valid(self, generation_id: int | None) -> bool:
+        """Return True only when ``generation_id`` exists, is >= barrier, and is non-terminal."""
+        if not isinstance(generation_id, int) or generation_id <= 0:
+            return False
+        if generation_id < self._min_valid_generation_id:
+            return False
+        rec = self._generations.get(generation_id)
+        return rec is not None and not rec.is_terminal
+
+    def is_generation_allowed_for_audio(self, generation_id: int | None) -> bool:
+        """Return True when outbound audio for ``generation_id`` is not cancelled/interrupted/failed.
+
+        Permits already-queued trailing PCM chunks of a generation whose TTS synthesis
+        finished or is awaiting browser playback acknowledgement.
+        """
+        if not isinstance(generation_id, int) or generation_id <= 0:
+            return False
+        if generation_id < self._min_valid_generation_id:
+            return False
+        rec = self._generations.get(generation_id)
+        return rec is not None and not rec.is_cancelled_or_failed
+
+    def is_generation_terminal_or_stale(self, generation_id: int | None) -> bool:
+        """Return True when ``generation_id`` has been invalidated, completed, or predates barrier."""
+        if not isinstance(generation_id, int) or generation_id <= 0:
+            return True
+        if generation_id < self._min_valid_generation_id:
+            return True
+        rec = self._generations.get(generation_id)
+        if rec is None:
+            return True
+        return rec.is_terminal
+
+    def record_stale_audio_discarded(
+        self,
+        generation_id: int | None,
+        *,
+        num_bytes: int = 0,
+        reason: str = "stale_or_unattributed",
+    ) -> None:
+        """Aggregate rejected stale/unattributed audio frames per generation to avoid log spam."""
+        self.stale_frames_rejected += 1
+        key = generation_id if isinstance(generation_id, int) else 0
+        now = time.perf_counter()
+        summary = self._stale_audio_summaries.get(key)
+        if summary is None:
+            self._stale_audio_summaries[key] = {
+                "generation_id": generation_id,
+                "discarded_frames": 1,
+                "discarded_bytes": num_bytes,
+                "reason": reason,
+                "first_discard_at": now,
+                "last_discard_at": now,
+            }
+        else:
+            summary["discarded_frames"] += 1
+            summary["discarded_bytes"] += num_bytes
+            summary["reason"] = reason
+            summary["last_discard_at"] = now
+
+    def flush_stale_audio_summaries(self) -> list[dict[str, Any]]:
+        """Emit one aggregated log line per generation for discarded stale audio frames."""
+        flushed: list[dict[str, Any]] = []
+        for summary in self._stale_audio_summaries.values():
+            rec = (
+                self._generations.get(summary["generation_id"])
+                if isinstance(summary["generation_id"], int)
+                else None
+            )
+            duration_ms = _ms(summary["first_discard_at"], summary["last_discard_at"])
+            entry = {
+                "generation_id": summary["generation_id"],
+                "turn_id": rec.turn_id if rec else None,
+                "discarded_frames": summary["discarded_frames"],
+                "discarded_bytes": summary["discarded_bytes"],
+                "reason": summary["reason"],
+                "window_ms": duration_ms,
+                "total_stale_rejected": self.stale_frames_rejected,
+            }
+            self._log("stale_audio_summary", **entry)
+            flushed.append(entry)
+        self._stale_audio_summaries.clear()
+        return flushed
+
+    def record_stale_text_discarded(
+        self,
+        generation_id: int | None,
+        *,
+        reason: str = "stale_or_cancelled",
+    ) -> None:
+        """Track and log a rejected stale or cancelled LLM text frame."""
+        self.stale_text_rejected += 1
+        rec = self._generations.get(generation_id) if isinstance(generation_id, int) else None
+        self._log(
+            "stale_text_discarded",
+            turn_id=rec.turn_id if rec else None,
+            generation_id=generation_id,
+            reason=reason,
+            total_stale_text_rejected=self.stale_text_rejected,
+        )
+
+    def record_audio_queued(
+        self,
+        generation_id: int,
+        *,
+        pending_bytes: int = 0,
+        oldest_queued_gen_id: int | None = None,
+    ) -> None:
+        if not self.is_generation_allowed_for_audio(generation_id):
+            return
+        rec = self._generations[generation_id]
+        if rec.audio_first_queued_at is None:
+            rec.audio_first_queued_at = time.perf_counter()
+            self._log(
+                "audio_first_queued",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                tts_to_queue_ms=_ms(rec.tts_first_audio_at, rec.audio_first_queued_at),
+                pending_bytes=pending_bytes,
+                oldest_queued_gen_id=oldest_queued_gen_id,
+            )
+
+    def record_audio_dequeued(
+        self,
+        generation_id: int,
+        *,
+        queue_wait_ms: float | None = None,
+        current_tx_gen_id: int | None = None,
+    ) -> None:
+        if not self.is_generation_allowed_for_audio(generation_id):
+            return
+        rec = self._generations[generation_id]
+        if rec.audio_first_dequeued_at is None:
+            rec.audio_first_dequeued_at = time.perf_counter()
+            self._log(
+                "audio_first_dequeued",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                queue_to_dequeue_ms=_ms(rec.audio_first_queued_at, rec.audio_first_dequeued_at),
+                queue_wait_ms=round(queue_wait_ms, 2) if queue_wait_ms is not None else None,
+                current_tx_gen_id=current_tx_gen_id,
+            )
+
+    def mark_tts_synthesis_completed(self, generation_id: int) -> None:
+        rec = self._generations.get(generation_id)
+        if rec is None or rec.is_cancelled_or_failed or rec.tts_completed_at is not None:
+            return
+        rec.tts_completed_at = time.perf_counter()
+        self._log(
+            "tts_synthesis_completed",
+            turn_id=rec.turn_id,
+            generation_id=rec.generation_id,
+            duration_ms=_ms(rec.tts_first_text_at, rec.tts_completed_at),
+        )
+
+    def mark_server_tx_completed(self, generation_id: int) -> GenerationRecord | None:
+        rec = self._generations.get(generation_id)
+        if rec is None or rec.is_cancelled_or_failed or rec.server_tx_completed_at is not None:
+            return None
+        rec.server_tx_completed_at = time.perf_counter()
+        if rec.state in ("pending", "generating", "synthesizing", "transmitting"):
+            rec.state = "awaiting_playback_ack"
+        self._log(
+            "server_tx_completed",
+            turn_id=rec.turn_id,
+            generation_id=rec.generation_id,
+            duration_ms=_ms(rec.tts_first_audio_at, rec.server_tx_completed_at),
+        )
+        return rec
+
+    def acknowledge_browser_playback_completed(self, generation_id: int) -> bool:
+        """Finalize generation upon browser ``playback_completed`` ack (idempotent)."""
+        rec = self._generations.get(generation_id)
+        if rec is None or rec.is_cancelled_or_failed or rec.state == "completed":
+            return False
+        rec.browser_playback_completed_at = time.perf_counter()
+        rec.state = "completed"
+        rec.completed_at = rec.browser_playback_completed_at
+        if self._active_llm_gen_id == rec.generation_id:
+            self._active_llm_gen_id = None
+        if self._active_tts_gen_id == rec.generation_id:
+            self._active_tts_gen_id = None
+        summary = rec.summary()
+        self._completed_turns.append(summary)
+        self._log("browser_playback_completed", **summary)
+        self._evict_old_records()
+        return True
+
+    def mark_first_interim_during_assistant(self, generation_id: int) -> None:
+        rec = self._generations.get(generation_id)
+        if rec is None or rec.is_cancelled_or_failed:
+            return
+        if rec.first_interim_during_assistant_at is None:
+            rec.first_interim_during_assistant_at = time.perf_counter()
+            self._log(
+                "first_interim_during_assistant",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+            )
+
+    def record_audio_serialized(self, generation_id: int, num_bytes: int) -> None:
+        """Record that PCM bytes for ``generation_id`` were serialized into a wire envelope."""
+        if num_bytes <= 0 or not self.is_generation_allowed_for_audio(generation_id):
+            return
+        rec = self._generations[generation_id]
+        if rec.audio_serialized_at is None:
+            rec.audio_serialized_at = time.perf_counter()
+            if rec.state in ("pending", "generating", "synthesizing"):
+                rec.state = "transmitting"
+            self._log(
+                "audio_serialized",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                num_bytes=num_bytes,
+            )
+
+    def record_audio_send_succeeded(self, generation_id: int, num_bytes: int) -> None:
+        """Record confirmed WebSocket send completion for ``generation_id``."""
+        if num_bytes <= 0 or not self.is_generation_allowed_for_audio(generation_id):
+            return
+        rec = self._generations[generation_id]
+        if rec.tts_first_audio_at is None:
+            return
+        if rec.first_audio_sent_at is None:
+            now = time.perf_counter()
+            if now >= rec.tts_first_audio_at:
+                rec.first_audio_sent_at = now
+                if rec.state in ("pending", "generating", "synthesizing"):
+                    rec.state = "transmitting"
+                self._log(
+                    "first_audio_sent",
+                    turn_id=rec.turn_id,
+                    generation_id=rec.generation_id,
+                    duration_ms=_ms(rec.turn_committed_at, rec.first_audio_sent_at),
+                    tts_to_sent_ms=_ms(rec.tts_first_audio_at, rec.first_audio_sent_at),
+                )
+
+    def invalidate_active_generation(
+        self,
+        *,
+        reason: str = "user_speech",
+        generation_id: int | None = None,
+    ) -> GenerationRecord | None:
+        """Synchronously invalidate the active (or specified) generation for barge-in.
+
+        Returns ``None`` if no active generation exists or if it was already invalidated
+        (incrementing ``duplicate_interruptions_suppressed`` in that case).
+        """
+        rec = (
+            self._generations.get(generation_id)
+            if generation_id is not None
+            else self.interruptible_generation
+        )
+        if rec is None:
+            return None
+        if rec.is_cancelled_or_failed:
+            self.duplicate_interruptions_suppressed += 1
+            self._log(
+                "duplicate_interruption_suppressed",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                reason=reason,
+                total_suppressed=self.duplicate_interruptions_suppressed,
+            )
+            return None
+        if rec.state == "completed":
+            return None
+        rec.state = "interrupted"
+        rec.cancelled_at = time.perf_counter()
+        rec.interruption_reason = reason
+        self._min_valid_generation_id = max(
+            self._min_valid_generation_id, rec.generation_id + 1
+        )
+        self._pending_audio_bytes = deque(
+            item for item in self._pending_audio_bytes if item[0] >= self._min_valid_generation_id
+        )
+        # Preserve a cancelled tombstone for any unclaimed pending TTS slot so a delayed
+        # TTSStartedFrame from the cancelled generation cannot steal the next generation's ID.
+        self._pending_tts_slots = deque(
+            (gid, True if gid == rec.generation_id else cancelled)
+            for gid, cancelled in self._pending_tts_slots
+        )
+        if self._active_llm_gen_id == rec.generation_id:
+            self._active_llm_gen_id = None
+        if self._active_tts_gen_id == rec.generation_id:
+            self._active_tts_gen_id = None
+        self.interrupted_count += 1
+        summary = rec.summary()
+        summary["interruption_reason"] = reason
+        self._completed_turns.append(summary)
+        self._log("generation_invalidated", **summary)
+        self._evict_old_records()
+        return rec
+
+    def _evict_old_records(self) -> None:
+        if len(self._generations) > MAX_COMPLETED_RECORDS:
+            terminal_ids = [
+                gid for gid, rec in self._generations.items() if rec.is_terminal
+            ]
+            overflow = len(self._generations) - MAX_COMPLETED_RECORDS
+            for gid in terminal_ids[:overflow]:
+                rec = self._generations.pop(gid, None)
+                if rec and rec.tts_context_id:
+                    self._tts_context_to_gen.pop(rec.tts_context_id, None)
+        if len(self._user_turn_timestamps) > MAX_COMPLETED_RECORDS:
+            overflow = len(self._user_turn_timestamps) - MAX_COMPLETED_RECORDS
+            for tid in list(self._user_turn_timestamps)[:overflow]:
+                if tid != self._active_user_turn_id:
+                    self._user_turn_timestamps.pop(tid, None)
+        if len(self._tts_context_to_gen) > MAX_COMPLETED_RECORDS * 2:
+            overflow = len(self._tts_context_to_gen) - MAX_COMPLETED_RECORDS * 2
+            for ctx_id in list(self._tts_context_to_gen)[:overflow]:
+                self._tts_context_to_gen.pop(ctx_id, None)
+
+    def _resolve_generation(
+        self,
+        generation_id: int | None = None,
+        *,
+        context_id: str | None = None,
+        prefer: Literal["llm", "tts"] | None = None,
+    ) -> GenerationRecord | None:
+        if generation_id is not None:
+            return self._generations.get(generation_id)
+        if context_id is not None:
+            mapped = self._tts_context_to_gen.get(context_id)
+            if mapped is not None:
+                return self._generations.get(mapped)
+            # Explicit unknown context_id must never silently attach to a different turn.
+            return None
+        if prefer == "tts" and self._active_tts_gen_id is not None:
+            return self._generations.get(self._active_tts_gen_id)
+        if prefer == "llm" and self._active_llm_gen_id is not None:
+            return self._generations.get(self._active_llm_gen_id)
+        return self.current_turn
+
+    def _ensure_generation_for_legacy_call(self, prefer: Literal["llm", "tts"] = "llm") -> GenerationRecord:
+        rec = self._resolve_generation(prefer=prefer)
+        if rec is None:
+            rec = self.start_generation()
+        return rec
+
+    def mark_pipeline_built(self) -> float:
+        self.pipeline_built_at = time.perf_counter()
+        duration = _ms(self.session_created_at, self.pipeline_built_at) or 0.0
+        self._log("pipeline_built", duration_ms=duration)
+        return duration
+
+    def mark_session_ready(self) -> float:
+        self.session_ready_at = time.perf_counter()
+        duration = _ms(self.session_created_at, self.session_ready_at) or 0.0
+        # Provider WebSockets connect asynchronously after runner starts; report
+        # pipeline construction separately from session_ready frame emission.
+        self._log(
+            "session_initialized",
+            duration_ms=duration,
+            pipeline_build_ms=_ms(self.session_created_at, self.pipeline_built_at),
+            readiness_scope="pipeline_ready_not_provider_connected",
+        )
+        return duration
+
+    def start_user_turn(self) -> int:
+        self._turn_counter += 1
+        turn_id = self._turn_counter
+        self._active_user_turn_id = turn_id
+        self._user_turn_timestamps[turn_id] = (None, None)
+        return turn_id
+
+    def ensure_user_turn(self) -> int:
+        if self._active_user_turn_id is None:
+            return self.start_user_turn()
+        return self._active_user_turn_id
+
+    def start_turn(self) -> GenerationRecord:
+        """Start a new user turn and an associated generation record."""
+        turn_id = self.start_user_turn()
+        return self.start_generation(turn_id=turn_id)
+
+    def ensure_turn(self) -> GenerationRecord:
+        rec = self.current_turn
+        if rec is None:
+            return self.start_turn()
+        return rec
+
+    def start_generation(
+        self,
+        turn_id: int | None = None,
+        *,
+        user_message_ref: dict[str, Any] | None = None,
+    ) -> GenerationRecord:
+        """Allocate a new assistant generation bound to an explicit ``turn_id``."""
+        if turn_id is None:
+            turn_id = self.resolve_turn_for_message(user_message_ref)
+        self.resolve_turn(turn_id, status="generated")
+        # Auto-finalize any prior generation still awaiting a missing browser
+        # playback_completed ack so it cannot block or leak unbounded records.
+        for prev in list(self._generations.values()):
+            if prev.state == "awaiting_playback_ack":
+                self._finalize_superseded_ack(prev)
+        self._generation_counter += 1
+        gen_id = self._generation_counter
+        final_at, committed_at = self._user_turn_timestamps.get(turn_id, (None, None))
+        rec = GenerationRecord(
+            session_id=self.session_id,
+            turn_id=turn_id,
+            generation_id=gen_id,
+            user_message_ref=user_message_ref,
+            final_transcript_at=final_at,
+            turn_committed_at=committed_at,
+        )
+        self._generations[gen_id] = rec
+        self._active_llm_gen_id = gen_id
+        self._evict_old_records()
+        return rec
+
+    def get_generation(self, generation_id: int) -> GenerationRecord | None:
+        return self._generations.get(generation_id)
+
+    def get_committed_turn(self, turn_id: int) -> CommittedTurn | None:
+        return self._committed_turns.get(turn_id)
+
+    def is_context_cancelled(self, context_id: str | None) -> bool:
+        if not context_id:
+            return False
+        if context_id in self._cancelled_tts_context_ids:
+            return True
+        mapped = self._tts_context_to_gen.get(context_id)
+        if mapped is None:
+            return False
+        rec = self._generations.get(mapped)
+        return rec is not None and rec.is_cancelled_or_failed
+
+    def clear_stale_tombstones_on_fence(self) -> int:
+        """Remove cancelled TTS tombstones predating ``_min_valid_generation_id`` after clear fence."""
+        before = len(self._pending_tts_slots)
+        kept: deque[tuple[int, bool]] = deque()
+        for gid, cancelled in self._pending_tts_slots:
+            if cancelled and gid < self._min_valid_generation_id:
+                self._log("tombstone_cleared_at_fence", generation_id=gid)
+                continue
+            kept.append((gid, cancelled))
+        self._pending_tts_slots = kept
+        return before - len(kept)
+
+    def enqueue_tts_generation(self, generation_id: int) -> None:
+        """Register a generation whose text was just sent to TTS before ``TTSStartedFrame`` arrives."""
+        if not self.is_generation_valid(generation_id):
+            return
+        rec = self._generations.get(generation_id)
+        # Never re-enqueue a generation already claimed by a TTS context_id.
+        if rec is None or rec.tts_context_id is not None:
+            return
+        if not any(gid == generation_id for gid, _ in self._pending_tts_slots):
+            self._pending_tts_slots.append((generation_id, False))
+            if len(self._pending_tts_slots) > MAX_COMPLETED_RECORDS:
+                self._pending_tts_slots.popleft()
+
+    def claim_pending_tts_generation(self, context_id: str | None) -> int | None:
+        """Bind a new TTS ``context_id`` to the oldest pending TTS slot.
+
+        If the oldest slot is a cancelled tombstone, consumes the tombstone and returns
+        ``None`` so a delayed ``TTSStartedFrame`` from a cancelled generation can never
+        claim the subsequent generation.
+        """
+        if context_id and context_id in self._tts_context_to_gen:
+            return self._tts_context_to_gen[context_id]
+        if context_id and context_id in self._cancelled_tts_context_ids:
+            return None
+        if not self._pending_tts_slots:
+            return None
+        candidate, cancelled = self._pending_tts_slots.popleft()
+        if cancelled or not self.is_generation_valid(candidate):
+            self._log(
+                "tombstone_consumed_no_audio",
+                generation_id=candidate,
+                has_context_id=bool(context_id),
+            )
+            if context_id:
+                self._cancelled_tts_context_ids.add(context_id)
+                if len(self._cancelled_tts_context_ids) > MAX_COMPLETED_RECORDS * 2:
+                    self._cancelled_tts_context_ids.pop()
+            return None
+        self._active_tts_gen_id = candidate
+        if context_id:
+            self.bind_tts_context(context_id, candidate)
+        return candidate
+
+    def bind_tts_context(self, context_id: str, generation_id: int) -> None:
+        """Associate a native Pipecat TTS ``context_id`` with a ``generation_id``."""
+        if not context_id or generation_id not in self._generations:
+            return
+        self._tts_context_to_gen[context_id] = generation_id
+        rec = self._generations[generation_id]
+        if rec.tts_context_id is None:
+            rec.tts_context_id = context_id
+        self._evict_old_records()
+
+    def resolve_generation_for_tts(self, context_id: str | None) -> int | None:
+        if context_id is not None:
+            return self._tts_context_to_gen.get(context_id)
+        if self._active_tts_gen_id is not None:
+            return self._active_tts_gen_id
+        return self._active_llm_gen_id
+
+    def mark_final_transcript(self, turn_id: int | None = None) -> int:
+        tid = turn_id if turn_id is not None else self.ensure_user_turn()
+        now = time.perf_counter()
+        _, committed_at = self._user_turn_timestamps.get(tid, (None, None))
+        self._user_turn_timestamps[tid] = (now, committed_at)
+        self._log("final_transcript_received", turn_id=tid)
+        return tid
+
+    def _evict_old_turns(self) -> None:
+        if len(self._committed_turns) > MAX_COMPLETED_RECORDS:
+            overflow = len(self._committed_turns) - MAX_COMPLETED_RECORDS
+            resolved_ids = [
+                tid for tid, ct in self._committed_turns.items() if ct.status != "pending"
+            ]
+            for tid in resolved_ids[:overflow]:
+                removed = self._committed_turns.pop(tid, None)
+                if removed and removed.user_message_ref is not None:
+                    self._msg_id_to_turn_id.pop(id(removed.user_message_ref), None)
+
+    def bind_turn_message(self, turn_id: int, user_message_ref: dict[str, Any] | None) -> None:
+        """Bind a committed turn explicitly to its originating user message object identity."""
+        ct = self._committed_turns.get(turn_id)
+        if ct is not None and user_message_ref is not None:
+            ct.user_message_ref = user_message_ref
+            self._msg_id_to_turn_id[id(user_message_ref)] = turn_id
+
+    def resolve_turn(
+        self,
+        turn_id: int,
+        *,
+        status: TurnResolutionStatus,
+        reason: str | None = None,
+    ) -> None:
+        ct = self._committed_turns.get(turn_id)
+        if ct is None or ct.status != "pending":
+            return
+        ct.status = status
+        ct.resolution_reason = reason
+        if self._latest_committed_turn_id == turn_id:
+            self._latest_committed_turn_id = None
+        if status == "abandoned":
+            self._user_turn_timestamps.pop(turn_id, None)
+            self._log("user_turn_abandoned", turn_id=turn_id, reason=reason or "abandoned")
+        elif status == "suppressed":
+            self._user_turn_timestamps.pop(turn_id, None)
+            self._log("user_turn_suppressed", turn_id=turn_id, reason=reason or "suppressed")
+        elif status == "cancelled":
+            self._user_turn_timestamps.pop(turn_id, None)
+            self._log("user_turn_cancelled", turn_id=turn_id, reason=reason or "cancelled")
+        self._evict_old_turns()
+
+    def abandon_older_pending_turns(
+        self, before_turn_id: int, *, reason: str = "superseded_without_llm_request"
+    ) -> list[int]:
+        """Abandon any unresolved committed turns strictly older than ``before_turn_id``."""
+        abandoned: list[int] = []
+        for tid, ct in list(self._committed_turns.items()):
+            if ct.status == "pending" and tid < before_turn_id:
+                self.resolve_turn(tid, status="abandoned", reason=reason)
+                abandoned.append(tid)
+        return abandoned
+
+    def resolve_turn_for_message(self, user_message_ref: dict[str, Any] | None) -> int:
+        """Resolve explicit ``turn_id`` via object identity first, never stealing older pending turns."""
+        if user_message_ref is not None:
+            mapped = self._msg_id_to_turn_id.get(id(user_message_ref))
+            if mapped is not None:
+                self.abandon_older_pending_turns(mapped)
+                return mapped
+
+        if self._latest_committed_turn_id is not None:
+            ct = self._committed_turns.get(self._latest_committed_turn_id)
+            if ct is not None and ct.status == "pending":
+                if user_message_ref is not None and ct.user_message_ref is None:
+                    self.bind_turn_message(ct.turn_id, user_message_ref)
+                self.abandon_older_pending_turns(ct.turn_id)
+                return ct.turn_id
+
+        # No valid pending turn -> allocate a fresh turn_id (never reuse an orphan!).
+        new_tid = self.ensure_user_turn()
+        self.abandon_older_pending_turns(new_tid)
+        return new_tid
+
+    def suppress_pending_turn(
+        self, *, turn_id: int | None = None, reason: str = "stop_command"
+    ) -> int | None:
+        """Mark the target (or latest) pending committed turn as suppressed."""
+        tid = turn_id if turn_id is not None else self._latest_committed_turn_id
+        if tid is None:
+            self._log("standalone_pause_suppressed", reason=reason)
+            return None
+        self.resolve_turn(tid, status="suppressed", reason=reason)
+        return tid
+
+    def abandon_turn(self, turn_id: int, *, reason: str = "empty_transcript") -> None:
+        """Explicitly abandon a turn (e.g., empty transcript or interim-only)."""
+        ct = self._committed_turns.get(turn_id)
+        if ct is None:
+            self._user_turn_timestamps.pop(turn_id, None)
+            self._log("user_turn_abandoned", turn_id=turn_id, reason=reason)
+            if self._active_user_turn_id == turn_id:
+                self._active_user_turn_id = None
+            return
+        self.resolve_turn(turn_id, status="abandoned", reason=reason)
+        if self._active_user_turn_id == turn_id:
+            self._active_user_turn_id = None
+
+    def abandon_pending_turns(self, *, reason: str = "session_end") -> list[int]:
+        """Abandon all remaining pending committed turns cleanly."""
+        abandoned: list[int] = []
+        for tid, ct in list(self._committed_turns.items()):
+            if ct.status == "pending":
+                self.resolve_turn(tid, status="abandoned", reason=reason)
+                abandoned.append(tid)
+        return abandoned
+
+    def mark_turn_committed(
+        self,
+        turn_id: int | None = None,
+        *,
+        user_message_ref: dict[str, Any] | None = None,
+    ) -> int:
+        tid = turn_id if turn_id is not None else self.ensure_user_turn()
+        final_at, committed_at = self._user_turn_timestamps.get(tid, (None, None))
+        if committed_at is None:
+            committed_at = time.perf_counter()
+            self._user_turn_timestamps[tid] = (final_at, committed_at)
+            ct = CommittedTurn(
+                turn_id=tid,
+                user_message_ref=user_message_ref,
+                final_transcript_at=final_at,
+                committed_at=committed_at,
+            )
+            self._committed_turns[tid] = ct
+            if user_message_ref is not None:
+                self._msg_id_to_turn_id[id(user_message_ref)] = tid
+            self._latest_committed_turn_id = tid
+            self._log("user_turn_committed", turn_id=tid)
+            self._evict_old_turns()
+        # Next user utterance will start a fresh user turn id.
+        if self._active_user_turn_id == tid:
+            self._active_user_turn_id = None
+        return tid
+
+    def mark_llm_request_started(
+        self, generation_id: int | None = None
+    ) -> GenerationRecord | None:
+        rec = (
+            self._resolve_generation(generation_id, prefer="llm")
+            if generation_id is not None
+            else self._ensure_generation_for_legacy_call(prefer="llm")
+        )
+        if rec is None or rec.is_terminal:
+            return rec
+        if rec.llm_request_started_at is None:
+            rec.llm_request_started_at = time.perf_counter()
+            rec.state = "generating"
+            self._active_llm_gen_id = rec.generation_id
+            self._log(
+                "llm_request_started",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+            )
+        return rec
+
+    def mark_llm_first_token(
+        self, generation_id: int | None = None
+    ) -> GenerationRecord | None:
+        rec = (
+            self._resolve_generation(generation_id, prefer="llm")
+            if generation_id is not None
+            else self._ensure_generation_for_legacy_call(prefer="llm")
+        )
+        if rec is None or rec.is_terminal:
+            return rec
+        if rec.llm_first_token_at is None:
+            rec.llm_first_token_at = time.perf_counter()
+            self._log(
+                "llm_first_token",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                duration_ms=_ms(rec.llm_request_started_at, rec.llm_first_token_at),
+            )
+        return rec
+
+    def mark_llm_completed(
+        self, generation_id: int | None = None, *, assistant_text: str = ""
+    ) -> GenerationRecord | None:
+        rec = self._resolve_generation(generation_id, prefer="llm")
+        if rec is None or rec.is_terminal:
+            return rec
+        if rec.llm_completed_at is None:
+            rec.llm_completed_at = time.perf_counter()
+            rec.assistant_text = assistant_text
+            self._log(
+                "llm_completed",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                duration_ms=_ms(rec.llm_request_started_at, rec.llm_completed_at),
+                word_count=len(assistant_text.split()) if assistant_text else 0,
+            )
+        if self._active_llm_gen_id == rec.generation_id:
+            self._active_llm_gen_id = None
+        return rec
+
+    def mark_tts_first_text(
+        self,
+        generation_id: int | None = None,
+        *,
+        context_id: str | None = None,
+    ) -> GenerationRecord | None:
+        rec = (
+            self._resolve_generation(generation_id, context_id=context_id, prefer="tts")
+            if (generation_id is not None or context_id is not None)
+            else self._ensure_generation_for_legacy_call(prefer="llm")
+        )
+        if rec is None or rec.is_terminal:
+            return rec
+        if rec.tts_first_text_at is None:
+            rec.tts_first_text_at = time.perf_counter()
+            if rec.state in ("pending", "generating"):
+                rec.state = "synthesizing"
+            self._active_tts_gen_id = rec.generation_id
+            if context_id is not None:
+                self.bind_tts_context(context_id, rec.generation_id)
+            self._log(
+                "tts_first_text_submitted",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+            )
+        return rec
+
+    def record_tts_ttfb_ms(
+        self,
+        value_ms: float,
+        *,
+        generation_id: int | None = None,
+        context_id: str | None = None,
+    ) -> None:
+        rec = (
+            self._resolve_generation(generation_id, context_id=context_id, prefer="tts")
+            if (generation_id is not None or context_id is not None)
+            else self._ensure_generation_for_legacy_call(prefer="tts")
+        )
+        if rec is None or rec.is_terminal:
+            return
+        if rec.tts_ttfb_ms is None:
+            rec.tts_ttfb_ms = round(value_ms, 2)
+            self._log(
+                "tts_ttfb_reported",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                duration_ms=rec.tts_ttfb_ms,
+                source="pipecat_metrics_frame",
+            )
+
+    def mark_tts_first_audio(
+        self,
+        generation_id: int | None = None,
+        *,
+        context_id: str | None = None,
+        num_bytes: int = 0,
+    ) -> GenerationRecord | None:
+        rec = (
+            self._resolve_generation(generation_id, context_id=context_id, prefer="tts")
+            if (generation_id is not None or context_id is not None)
+            else self._ensure_generation_for_legacy_call(prefer="tts")
+        )
+        if rec is None or rec.is_terminal:
+            return rec
+        if rec.tts_first_audio_at is None:
+            rec.tts_first_audio_at = time.perf_counter()
+            if rec.state in ("pending", "generating"):
+                rec.state = "synthesizing"
+            self._active_tts_gen_id = rec.generation_id
+            self._log(
+                "tts_first_audio_received",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                duration_ms=_ms(rec.tts_first_text_at, rec.tts_first_audio_at),
+            )
+        if num_bytes > 0:
+            self._enqueue_pending_audio(rec.generation_id, num_bytes)
+        return rec
+
+    def _enqueue_pending_audio(self, generation_id: int, num_bytes: int) -> None:
+        if self._pending_audio_bytes and self._pending_audio_bytes[-1][0] == generation_id:
+            self._pending_audio_bytes[-1][1] += num_bytes
+            return
+        if len(self._pending_audio_bytes) >= MAX_PENDING_AUDIO_CHUNKS:
+            self._pending_audio_bytes.popleft()
+        self._pending_audio_bytes.append([generation_id, num_bytes])
+
+    def record_audio_sent(
+        self, num_bytes: int, *, generation_id: int | None = None
+    ) -> int | None:
+        """Attribute outbound PCM bytes to the originating generation via FIFO queue.
+
+        Returns ``None`` when attribution cannot be established (e.g., startup
+        silence or stale/untracked audio) rather than attaching to the latest turn.
+        """
+        if num_bytes <= 0:
+            return None
+
+        attributed_gen_id: int | None = generation_id
+        if attributed_gen_id is None:
+            if not self._pending_audio_bytes:
+                return None
+            head = self._pending_audio_bytes[0]
+            attributed_gen_id = head[0]
+            remaining = num_bytes
+            while remaining > 0 and self._pending_audio_bytes:
+                entry = self._pending_audio_bytes[0]
+                if entry[1] <= remaining:
+                    remaining -= entry[1]
+                    self._pending_audio_bytes.popleft()
+                else:
+                    entry[1] -= remaining
+                    remaining = 0
+
+        rec = self._generations.get(attributed_gen_id)
+        if rec is None or rec.is_terminal:
+            return None
+
+        # Never record first_audio_sent before TTS audio receipt for this generation.
+        if rec.tts_first_audio_at is None:
+            return None
+
+        if rec.first_audio_sent_at is None:
+            now = time.perf_counter()
+            if now >= rec.tts_first_audio_at:
+                rec.first_audio_sent_at = now
+                self._log(
+                    "first_audio_sent",
+                    turn_id=rec.turn_id,
+                    generation_id=rec.generation_id,
+                    duration_ms=_ms(rec.turn_committed_at, rec.first_audio_sent_at),
+                    tts_to_sent_ms=_ms(rec.tts_first_audio_at, rec.first_audio_sent_at),
+                )
+        return rec.generation_id
+
+    def mark_first_audio_sent(self) -> None:
+        """Legacy helper attributing to the currently active generation if TTS arrived."""
+        rec = self._resolve_generation(prefer="tts")
+        if rec is not None and not rec.is_terminal and rec.tts_first_audio_at is not None:
+            self.record_audio_sent(1, generation_id=rec.generation_id)
+
+    def cancel_generation(
+        self,
+        generation_id: int,
+        *,
+        interrupted: bool = False,
+        spoken_text: str = "",
+    ) -> GenerationRecord | None:
+        """Mark a generation cancelled or interrupted and drop its queued audio tracking."""
+        rec = self._generations.get(generation_id)
+        if rec is None or rec.is_terminal:
+            return rec
+        rec.state = "interrupted" if interrupted else "cancelled"
+        rec.cancelled_at = time.perf_counter()
+        if spoken_text:
+            rec.spoken_text = spoken_text
+        self._min_valid_generation_id = max(
+            self._min_valid_generation_id, rec.generation_id + 1
+        )
+        self._pending_audio_bytes = deque(
+            item for item in self._pending_audio_bytes if item[0] != generation_id
+        )
+        if self._active_llm_gen_id == generation_id:
+            self._active_llm_gen_id = None
+        if self._active_tts_gen_id == generation_id:
+            self._active_tts_gen_id = None
+        summary = rec.summary()
+        self._completed_turns.append(summary)
+        self._log("generation_cancelled", **summary)
+        self._evict_old_records()
+        return rec
+
+    def complete_generation(
+        self, generation_id: int | None = None
+    ) -> dict[str, object] | None:
+        """Finalize a generation exactly once and record its bounded summary."""
+        rec = self._resolve_generation(generation_id, prefer="tts")
+        if rec is None or rec.is_terminal:
+            return None
+        rec.state = "completed"
+        rec.completed_at = time.perf_counter()
+        if self._active_llm_gen_id == rec.generation_id:
+            self._active_llm_gen_id = None
+        if self._active_tts_gen_id == rec.generation_id:
+            self._active_tts_gen_id = None
+        summary = rec.summary()
+        self._completed_turns.append(summary)
+        self._log("turn_completed", **summary)
+        self._evict_old_records()
+        return summary
+
+    def complete_turn(self) -> dict[str, object] | None:
+        """Backwards-compatible wrapper finalizing the active generation."""
+        return self.complete_generation()
+
+    def _finalize_superseded_ack(self, rec: GenerationRecord) -> None:
+        """Finalize a generation whose browser playback_completed ack never arrived."""
+        rec.state = "completed"
+        rec.completed_at = time.perf_counter()
+        if self._active_llm_gen_id == rec.generation_id:
+            self._active_llm_gen_id = None
+        if self._active_tts_gen_id == rec.generation_id:
+            self._active_tts_gen_id = None
+        summary = rec.summary()
+        summary["completion_reason"] = "superseded_without_ack"
+        self._completed_turns.append(summary)
+        self._log("playback_ack_superseded", **summary)
+
+    def mark_cleanup_started(self) -> None:
+        if self.cleanup_started_at is None:
+            self.cleanup_started_at = time.perf_counter()
+            self._log("session_cleanup_started")
+
+    def mark_cleanup_completed(
+        self,
+        *,
+        pipeline_shutdown_duration_ms: float | None = None,
+        provider_cleanup_duration_ms: float | None = None,
+    ) -> float | None:
+        if self.cleanup_started_at is None:
+            return None
+        if self.cleanup_completed_at is None:
+            self.flush_stale_audio_summaries()
+            self.abandon_pending_turns(reason="session_cleanup")
+            self.cleanup_completed_at = time.perf_counter()
+            duration = _ms(self.cleanup_started_at, self.cleanup_completed_at)
+            extra: dict[str, object] = {}
+            if pipeline_shutdown_duration_ms is not None:
+                extra["pipeline_shutdown_duration_ms"] = pipeline_shutdown_duration_ms
+            if provider_cleanup_duration_ms is not None:
+                extra["provider_cleanup_duration_ms"] = provider_cleanup_duration_ms
+            self._log("session_cleanup_completed", duration_ms=duration, **extra)
+            return duration
+        return _ms(self.cleanup_started_at, self.cleanup_completed_at)

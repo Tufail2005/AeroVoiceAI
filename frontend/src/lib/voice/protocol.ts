@@ -1,0 +1,409 @@
+export const PROTOCOL_VERSION = "1.3.2";
+export const AUDIO_FRAMING = "gen_id_u32_be_pcm16";
+export const AUDIO_HEADER_BYTES = 4;
+export const AUDIO_IN_SAMPLE_RATE = 16000;
+export const AUDIO_OUT_SAMPLE_RATE = 24000;
+export const PCM_FRAME_SAMPLES = 320; // 20 ms at 16 kHz
+export const PCM_FRAME_BYTES = PCM_FRAME_SAMPLES * 2; // 640 bytes (PCM16 LE mono)
+
+// Bounded outbound backpressure policy (~1 second of 20 ms PCM frames).
+export const MAX_WS_BUFFERED_BYTES = PCM_FRAME_BYTES * 50; // 32,000 bytes
+export const WS_CONNECT_TIMEOUT_MS = 10_000;
+export const GRACEFUL_DISCONNECT_TIMEOUT_MS = 2_000;
+
+export type ConnectionState =
+  | "idle"
+  | "requesting_microphone"
+  | "connecting"
+  | "ready"
+  | "closing"
+  | "error";
+
+export interface SessionReadyEvent {
+  type: "session_ready";
+  session_id: string;
+  protocol_version?: string;
+  audio_framing?: string;
+  audio_in_sample_rate?: number;
+  audio_out_sample_rate?: number;
+  interruption_enabled?: boolean;
+}
+
+export interface TranscriptEvent {
+  type: "transcript";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+  role: "user" | "assistant";
+  text: string;
+  is_final: boolean;
+}
+
+export interface TurnStartedEvent {
+  type: "turn_started";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+}
+
+export interface TurnCompletedEvent {
+  type: "turn_completed";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+}
+
+export interface InterruptionEvent {
+  type: "interruption";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+  reason?: string;
+}
+
+export interface ServerErrorEvent {
+  type: "error";
+  session_id: string;
+  code: string;
+  message: string;
+  retryable?: boolean;
+}
+
+export interface SessionEndEvent {
+  type: "session_end";
+  session_id: string;
+  reason: string;
+}
+
+export type ServerEvent =
+  | SessionReadyEvent
+  | TranscriptEvent
+  | TurnStartedEvent
+  | TurnCompletedEvent
+  | InterruptionEvent
+  | ServerErrorEvent
+  | SessionEndEvent;
+
+export interface TranscriptEntry {
+  key: string;
+  sessionId: string;
+  turnId: number | null;
+  generationId?: number | null;
+  role: "user" | "assistant";
+  text: string;
+  isFinal: boolean;
+  isInterrupted?: boolean;
+}
+
+const ALLOWED_PROTOCOLS = new Set(["http:", "https:", "ws:", "wss:"]);
+
+/**
+ * Normalize a backend base URL (http/https/ws/wss) into a single `/ws` WebSocket URL.
+ * Rejects invalid protocols, embedded credentials, and mixed-content `ws://` on `https://` pages.
+ */
+export function normalizeWebSocketUrl(
+  rawUrl: string,
+  pageProtocol?: string,
+): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    throw new Error("Backend URL is empty.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Backend URL is not a valid URL.");
+  }
+
+  if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
+    throw new Error(`Unsupported backend URL protocol: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Backend URL must not include embedded credentials.");
+  }
+
+  if (parsed.protocol === "http:") {
+    parsed.protocol = "ws:";
+  } else if (parsed.protocol === "https:") {
+    parsed.protocol = "wss:";
+  }
+
+  if (pageProtocol === "https:" && parsed.protocol === "ws:") {
+    throw new Error(
+      "Insecure ws:// backend URL cannot be used from an https:// page.",
+    );
+  }
+
+  // Strip trailing slashes and append /ws exactly once.
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = cleanPath.endsWith("/ws") ? cleanPath : `${cleanPath}/ws`;
+  parsed.hash = "";
+
+  return parsed.toString();
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Validate and parse an inbound JSON control event from the backend. */
+export function parseServerEvent(raw: string): ServerEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+
+  if (!isObject(parsed) || typeof parsed.type !== "string") {
+    return null;
+  }
+  if (typeof parsed.session_id !== "string") {
+    return null;
+  }
+
+  const turnId = typeof parsed.turn_id === "number" ? parsed.turn_id : undefined;
+  const generationId =
+    typeof parsed.generation_id === "number" ? parsed.generation_id : undefined;
+
+  switch (parsed.type) {
+    case "session_ready":
+      return {
+        type: "session_ready",
+        session_id: parsed.session_id,
+        protocol_version:
+          typeof parsed.protocol_version === "string"
+            ? parsed.protocol_version
+            : undefined,
+        audio_framing:
+          typeof parsed.audio_framing === "string"
+            ? parsed.audio_framing
+            : undefined,
+        audio_in_sample_rate:
+          typeof parsed.audio_in_sample_rate === "number"
+            ? parsed.audio_in_sample_rate
+            : undefined,
+        audio_out_sample_rate:
+          typeof parsed.audio_out_sample_rate === "number"
+            ? parsed.audio_out_sample_rate
+            : undefined,
+        interruption_enabled:
+          typeof parsed.interruption_enabled === "boolean"
+            ? parsed.interruption_enabled
+            : undefined,
+      };
+    case "transcript": {
+      if (
+        (parsed.role !== "user" && parsed.role !== "assistant") ||
+        typeof parsed.text !== "string" ||
+        typeof parsed.is_final !== "boolean"
+      ) {
+        return null;
+      }
+      return {
+        type: "transcript",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+        role: parsed.role,
+        text: parsed.text,
+        is_final: parsed.is_final,
+      };
+    }
+    case "turn_started":
+      return {
+        type: "turn_started",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+      };
+    case "turn_completed":
+      return {
+        type: "turn_completed",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+      };
+    case "interruption":
+      return {
+        type: "interruption",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+        reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
+      };
+    case "error": {
+      if (typeof parsed.code !== "string" || typeof parsed.message !== "string") {
+        return null;
+      }
+      return {
+        type: "error",
+        session_id: parsed.session_id,
+        code: parsed.code,
+        message: parsed.message,
+        retryable:
+          typeof parsed.retryable === "boolean" ? parsed.retryable : undefined,
+      };
+    }
+    case "session_end": {
+      if (typeof parsed.reason !== "string") {
+        return null;
+      }
+      return {
+        type: "session_end",
+        session_id: parsed.session_id,
+        reason: parsed.reason,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+/**
+ * Merge a validated transcript event into the UI list without duplicates.
+ * - User interim/final events overwrite the same `(session, turn, role)` entry.
+ * - Assistant interim events append streamed deltas; final event replaces with authoritative text.
+ */
+export function applyTranscriptEvent(
+  entries: TranscriptEntry[],
+  event: TranscriptEvent,
+): TranscriptEntry[] {
+  const turnId = event.turn_id ?? null;
+  const generationId = event.generation_id ?? null;
+  const key =
+    event.role === "assistant" && generationId !== null
+      ? `${event.session_id}:${turnId ?? "none"}:gen:${generationId}:assistant`
+      : `${event.session_id}:${turnId ?? "none"}:${event.role}`;
+  const index = entries.findIndex((e) => e.key === key);
+
+  if (index === -1) {
+    const text = event.text;
+    if (!text.trim()) return entries;
+    return [
+      ...entries,
+      {
+        key,
+        sessionId: event.session_id,
+        turnId,
+        generationId,
+        role: event.role,
+        text,
+        isFinal: event.is_final,
+      },
+    ];
+  }
+
+  const existing = entries[index];
+  // Never regress a finalized or interrupted entry with late updates.
+  if (existing.isInterrupted) {
+    return entries;
+  }
+  if (existing.isFinal && !event.is_final) {
+    return entries;
+  }
+
+  let nextText: string;
+  if (event.role === "assistant" && !event.is_final) {
+    nextText = existing.text + event.text;
+  } else {
+    nextText = event.text;
+  }
+
+  if (nextText === existing.text && event.is_final === existing.isFinal) {
+    return entries;
+  }
+
+  const updated = entries.slice();
+  updated[index] = {
+    ...existing,
+    text: nextText,
+    isFinal: event.is_final || existing.isFinal,
+  };
+  return updated;
+}
+
+/** Mark an active assistant transcript entry as interrupted so late deltas cannot mutate it. */
+export function markTranscriptInterrupted(
+  entries: TranscriptEntry[],
+  sessionId: string,
+  generationId?: number,
+): TranscriptEntry[] {
+  let changed = false;
+  const updated = entries.map((entry) => {
+    if (entry.sessionId !== sessionId || entry.role !== "assistant") {
+      return entry;
+    }
+    const matches =
+      generationId !== undefined
+        ? entry.generationId === generationId
+        : !entry.isFinal;
+    if (!matches || entry.isInterrupted) {
+      return entry;
+    }
+    changed = true;
+    return {
+      ...entry,
+      isFinal: true,
+      isInterrupted: true,
+    };
+  });
+  return changed ? updated : entries;
+}
+
+/** Map backend error codes to safe, actionable user-facing messages. */
+export function mapErrorCodeToMessage(
+  code: string,
+  fallbackMessage?: string,
+): string {
+  switch (code) {
+    case "server_busy":
+      return "Another voice session is already active. Please try again in a moment.";
+    case "provider_unavailable":
+      return "The voice service is temporarily unavailable. Please try again later.";
+    case "provider_authentication_failed":
+      return "The voice service could not authenticate. Please contact support.";
+    case "provider_rate_limited":
+      return "The voice service is temporarily rate limited. Please try again shortly.";
+    case "provider_timeout":
+      return "The voice service timed out. Please reconnect and try again.";
+    case "stt_unavailable":
+      return "Speech recognition is temporarily unavailable. Please try again later.";
+    case "llm_unavailable":
+      return "The response service is temporarily unavailable. Please try again later.";
+    case "tts_unavailable":
+      return "Speech synthesis is temporarily unavailable. Please try again later.";
+    case "invalid_audio_frame":
+      return "An invalid audio frame was received. Please reconnect.";
+    case "connection_lost":
+      return "The voice connection was lost. Please reconnect.";
+    case "server_shutting_down":
+      return "The server is restarting. Please reconnect shortly.";
+    case "session_timeout":
+      return "Your session reached the 3-minute limit. Start a new conversation to continue.";
+    case "pipeline_error":
+    case "internal_error":
+      return "A voice processing error occurred. Please reconnect.";
+    case "origin_rejected":
+    case "invalid_origin":
+      return "Connection was rejected because this browser origin is not allowed.";
+    case "protocol_mismatch":
+      return "The voice server uses an incompatible audio protocol. Please refresh the page.";
+    default:
+      return fallbackMessage || "A voice connection error occurred. Please try again.";
+  }
+}
+
+export function devLog(
+  event: string,
+  data?: Record<string, unknown>,
+): void {
+  if (process.env.NODE_ENV !== "development") return;
+  if (data) {
+    console.info(`[AeroVoice:${event}]`, data);
+  } else {
+    console.info(`[AeroVoice:${event}]`);
+  }
+}
