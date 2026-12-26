@@ -6,28 +6,26 @@ Project-wide instructions for AI coding agents and contributors working in **Aer
 
 - Roadmap: [docs/roadmap.md](docs/roadmap.md) (branch: `feature/cloud-platform`).
 - Architecture: [docs/architecture.md](docs/architecture.md).
-- **Existing (legacy) runtime:** `frontend/` (Next.js 16 + TypeScript), `backend/` (Node.js/Express 5 + `ws`), `python-backend/` (local Faster-Whisper server).
-- **Planned (target) runtime:** `cloud-backend/` (FastAPI + Python 3.12 + `uv` + open-source Pipecat). English-only voice pipeline with Silero VAD and interruption handling is implemented; Milestone 1.5 (session lifecycle and failure resilience) is the current target. Milestone 1.4 (multilingual support) is deferred. Auth, RAG, and tools have not been implemented yet.
+- **Active runtime:** `frontend/` (Next.js 16 + TypeScript) and `backend/` (FastAPI + Python 3.12 + `uv` + open-source Pipecat, migrated from `cloud-backend/` in Milestone 1.7). Legacy Node.js and Faster-Whisper directories were archived outside the repository during consolidation. Milestone 1 is complete locally (English-only voice pipeline with Silero VAD using a shared stateless ONNX session and isolated per-session mutable state, interruption handling, session lifecycle resilience, cold-start timeout handling, and resource-constrained Docker benchmarking). Milestone 1.4 (multilingual support) is deferred. Actual Render deployment validation remains pending. Milestone 2 is the next development target; Auth, RAG, and tools have not been implemented yet.
 
 Do not mark any feature or milestone complete until it has been run and verified against its acceptance criteria.
 
 ## Architecture boundaries
 
 - **Frontend (`frontend/`):** Next.js 16, React 19, TypeScript, Tailwind CSS 4. Deployed on Vercel. Communicates with the backend over HTTPS/WSS. Reuse compatible browser audio/UI logic; avoid adding server-side voice orchestration to Next.js.
-- **New cloud backend (`cloud-backend/`):** Python 3.12, `uv`, FastAPI, single Uvicorn worker, open-source Pipecat. Deployed on Render Free.
+- **Backend (`backend/`):** Python 3.12, `uv`, FastAPI, single Uvicorn worker, open-source Pipecat (`==1.19.0`). Deployed on Render Free.
   - STT: Deepgram Nova-3 (`language=en`).
   - LLM: Groq `openai/gpt-oss-20b` (streaming, tool calling, `reasoning_effort="low"` for voice latency).
   - TTS: Deepgram Aura (`aura-asteria-en`) for English-only initial release. (Hindi, Hinglish, and dynamic language routing are deferred.)
   - Database, Auth, Storage: Supabase PostgreSQL + `pgvector`, Supabase Auth, Supabase Storage.
   - Embeddings: `gemini-embedding-2` (768 dimensions).
   - Document parsing: `pdfplumber` + `gemini-3.5-flash-lite` for complex/pricing tables.
-- **Legacy directories (`backend/`, `python-backend/`):** Preserve untouched until Milestone 1 is completed, benchmarked, and verified. Do not delete or rewrite them during Milestone 1.
-- **Forbidden in `cloud-backend/`:** Local Whisper, Kokoro, llama.cpp, CUDA/cuDNN DLLs, local transformer embedding models (`@xenova/transformers` / `sentence-transformers`), or paid voice orchestration platforms.
+- **Forbidden in `backend/`:** Local Whisper, Kokoro, llama.cpp, CUDA/cuDNN DLLs, local transformer embedding models (`@xenova/transformers` / `sentence-transformers`), or paid voice orchestration platforms.
 
 ## Coding conventions
 
 - **Smallest complete change:** Prefer standard library, existing repo patterns, and installed dependencies over custom wrappers or speculative abstractions.
-- **Python (`cloud-backend/`):**
+- **Python (`backend/`):**
   - Python 3.12 managed by `uv` (`pyproject.toml` + `uv.lock`).
   - Full type hints, `async`/`await` for all network and I/O paths; never block the asyncio event loop with CPU-heavy parsing or synchronous HTTP calls.
   - Use Pipecat's current `Settings` classes (e.g., `DeepgramSTTService.Settings`, `DeepgramTTSService.Settings`) rather than deprecated `LiveOptions`.
@@ -44,8 +42,8 @@ Do not mark any feature or milestone complete until it has been run and verified
 
 - **Secrets:** Never expose, print, log, overwrite, or commit `.env` files, API keys, service role keys, or tokens. Inspect variable names only.
 - **Environment files:**
-  - Preserve existing `backend/.env`, `frontend/.env`, and `cloud-backend/.env`.
-  - Keep `cloud-backend/.env.example` updated with empty/safe placeholder values whenever a new environment variable is added.
+  - Preserve existing `backend/.env` and `frontend/.env`.
+  - Keep `backend/.env.example` updated with empty/safe placeholder values whenever a new environment variable is added.
   - Keep all real `.env` and `.env.*` files excluded from Git.
 - **Server-side credentials:** Provider API keys (`DEEPGRAM_API_KEY`, `GROQ_API_KEY`, `GEMINI_API_KEY`, `SUPABASE_SECRET_KEY`, `DATABASE_URL`) live exclusively in the backend environment—never in `NEXT_PUBLIC_*` frontend variables.
 - **Untrusted inputs:** Validate WebSocket payloads, file uploads (type, size ≤ 5 MB, PDF page count ≤ 10), tool arguments, and agent ownership at every trust boundary.

@@ -17,15 +17,20 @@ function getStatusBadge(state: ConnectionState): {
   switch (state) {
     case "requesting_microphone":
       return {
-        label: "Requesting microphone…",
+        label: "Requesting microphone permission…",
         colorClass: "text-yellow-400",
       };
     case "connecting":
-      return { label: "Connecting to voice server…", colorClass: "text-yellow-400" };
+      return { label: "Connecting to server…", colorClass: "text-yellow-400" };
+    case "initializing":
+      return {
+        label: "Initializing voice engine…",
+        colorClass: "text-yellow-400",
+      };
     case "ready":
       return { label: "Connected", colorClass: "text-emerald-400" };
     case "closing":
-      return { label: "Ending conversation…", colorClass: "text-gray-400" };
+      return { label: "Disconnecting…", colorClass: "text-gray-400" };
     case "error":
       return { label: "Connection error", colorClass: "text-red-400" };
     case "idle":
@@ -57,10 +62,12 @@ export default function VoiceClient() {
   const isBusyTransition =
     connectionState === "requesting_microphone" ||
     connectionState === "connecting" ||
+    connectionState === "initializing" ||
     connectionState === "closing";
   const isActive =
     connectionState === "requesting_microphone" ||
     connectionState === "connecting" ||
+    connectionState === "initializing" ||
     connectionState === "ready" ||
     connectionState === "closing";
   const status = getStatusBadge(connectionState);

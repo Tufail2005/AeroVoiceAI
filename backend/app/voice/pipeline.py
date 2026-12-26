@@ -1009,6 +1009,10 @@ def create_default_services(settings: Settings) -> tuple[DeepgramSTTService, Gro
     return stt, llm, tts
 
 
+# Compatibility note: shares only the stateless ONNX InferenceSession across
+# sessions using Pipecat 1.19.0 internal Silero fields (_model, _windows_since_reset,
+# _low_confidence_windows). Re-verify test_shared_silero_onnx_session_isolates_per_session_state
+# before upgrading pipecat-ai.
 _SHARED_SILERO_SESSION: Any = None
 
 

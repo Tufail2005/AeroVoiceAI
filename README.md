@@ -1,117 +1,203 @@
 # AeroVoiceAI
 
-AeroVoiceAI is a browser-based voice assistant. Speak into your microphone and hear the assistant's reply as it is synthesized. The browser uses the same WebSocket protocol in both engine modes. The Node.js backend selects the speech and language-model providers when a client connects.
+Real-time English voice assistant built with a Next.js frontend and a FastAPI + Pipecat streaming backend over WebSockets.
+
+> **Current status:** Milestone 1 is **complete locally** (English cloud voice pipeline, Silero VAD with shared stateless ONNX session, interruption handling, session lifecycle resilience, cold-start reliability, resource-constrained Docker benchmarking, and repository consolidation). Milestone 1.4 (multilingual support) is **deferred**. Actual Render deployment validation remains **pending**. Milestone 2 (Supabase Auth, organization isolation, RLS, and configurable agents) is the next development target. See [docs/roadmap.md](docs/roadmap.md).
+
+## Implemented Features
+
+- **Streaming English voice loop:** Browser `AudioWorklet` (16 kHz mono PCM16 LE) → WebSocket (`/ws`) → Deepgram Nova-3 (`language=en`) → Groq `openai/gpt-oss-20b` (`reasoning_effort="low"`) → Deepgram Aura (`aura-asteria-en`, 24 kHz mono PCM16 LE) → Web Audio playback.
+- **Generation-owned audio framing:** 4-byte big-endian `generation_id` header on outbound PCM frames plus JSON control events (`session_ready`, `turn_started`, `turn_completed`, `interruption`, `playback_completed`, `error`, `session_end`).
+- **Turn handling & interruption:** Optional server-side Silero VAD (`ENABLE_VAD=true`) with a shared stateless ONNX `InferenceSession` and isolated per-session mutable VAD state; immediate browser playback cancellation on barge-in.
+- **Session lifecycle resilience:** Single-worker concurrency cap (`MAX_CONCURRENT_SESSIONS=1`), call duration cap (`MAX_SESSION_DURATION_SECONDS=180`), sanitized provider error mapping, bounded backpressure, origin validation, and idempotent cleanup.
+- **Cold-start reliability:** Separate WebSocket handshake (`60 s`) and `session_ready` (`30 s`) timeouts with distinct UI states (`Connecting to server…`, `Initializing voice engine…`).
+- **Privacy-safe logging:** Structured JSON logs scoped by `session_id` / `turn_id` without logging raw audio, transcripts (unless `ENABLE_DIAGNOSTIC_LOGS=true`), or secrets.
+
+### Planned (Not Yet Implemented)
+
+- **Milestone 2:** Supabase Auth, organization isolation, RLS, and configurable agents.
+- **Milestone 3:** PDF/TXT ingestion, `gemini-embedding-2` vectors, hybrid retrieval, and cited RAG answers.
+- **Milestone 4:** Backchannel discrimination, Smart Turn evaluation, and reversible interruption handling.
+- **Milestone 5:** Dental booking and real-estate listing tools.
+- **Milestone 6:** Agents, Playground, and Sessions dashboard UI.
+- **Deferred:** Hindi / Hinglish multilingual support.
 
 ## Architecture
 
-| Component | Current implementation |
-| --- | --- |
-| Browser | Next.js 16, React 19, TypeScript, and Tailwind CSS 4. The client uses the browser's microphone and Web Audio APIs for capture and playback. |
-| Backend | Express 5 and `ws` share one Node.js HTTP server. `backend/src/server.ts` exposes `GET /api/health` and passes WebSocket connections to `backend/src/orchestrator.ts`. |
-| Cloud engines | Deepgram Nova-3 for speech recognition (`en-IN`), Groq's `openai/gpt-oss-20b` for streamed chat completions, and Deepgram Aura (`aura-asteria-en`) for synthesis. The Groq adapter uses the OpenAI SDK against Groq's endpoint. |
-| Local engines | A FastAPI service runs Faster-Whisper `small.en` on CUDA in FP16. A separate llama.cpp server provides OpenAI-compatible chat completions. The Docker Compose configuration runs CPU Kokoro TTS with the `af_heart` voice. |
-| Document tooling | A separate PDF ingestion script and retrieval worker use Transformers.js embeddings. See [Document ingestion and retrieval](#document-ingestion-and-retrieval). |
+```mermaid
+flowchart LR
+    Browser["Browser (Next.js 16)<br/>AudioWorklet 16 kHz + Web Audio 24 kHz"]
+    API["FastAPI + Uvicorn (single worker)<br/>Pipecat 1.19.0 Pipeline"]
+    DG_STT["Deepgram Nova-3 STT<br/>(language=en)"]
+    GROQ["Groq LLM<br/>(openai/gpt-oss-20b)"]
+    DG_TTS["Deepgram Aura TTS<br/>(aura-asteria-en)"]
 
-`ENGINE_MODE=LOCAL` selects all three local engines. An unset value or any other value selects the cloud engines. Mode selection is server-wide, with no automatic fallback or per-user switch. The active transport is a direct WebSocket. LiveKit-related packages and some older WebRTC UI text remain in the frontend.
+    Browser <-->|"HTTPS / WSS (/ws)<br/>Binary PCM + JSON events"| API
+    API --> DG_STT
+    API --> GROQ
+    API --> DG_TTS
+```
 
-### Voice data flow
+## Technology Stack
 
-1. **Capture.** The user clicks **Connect & Allow Mic**. The browser requests echo cancellation, noise suppression, and automatic gain control, then uses a `ScriptProcessorNode` to convert microphone samples to mono, 48 kHz, signed 16-bit PCM. It sends that audio as binary WebSocket messages.
-2. **Transcribe.** In cloud mode the STT adapter accumulates finalized Deepgram transcript fragments and emits a turn on `UtteranceEnd`. In local mode Node forwards PCM to the Python service, which buffers roughly two seconds of audio at a time, downsamples to 16 kHz with SciPy, and runs English transcription with voice activity detection. Each batch with nonempty text emits a turn.
-3. **Generate.** The orchestrator appends the transcript to that connection's in-memory conversation history, which starts with a system prompt for concise spoken replies. As the LLM streams text, the orchestrator collects the full reply and splits the text into chunks for TTS.
-4. **Speak.** The TTS adapter makes sequential requests for those text chunks and streams raw PCM back over the same WebSocket. The browser interprets the reply as mono, 24 kHz, signed 16-bit PCM and schedules each chunk for playback. After synthesis completes, the assistant's reply is saved to the connection's history.
+| Layer | Technology |
+|---|---|
+| Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS 4, `AudioWorklet`, Web Audio API |
+| Backend | Python 3.12, `uv`, FastAPI, Uvicorn (`--workers 1`), `pipecat-ai==1.19.0`, `onnxruntime` |
+| STT / TTS | Deepgram Nova-3 (`en`) / Deepgram Aura (`aura-asteria-en`) |
+| LLM | Groq `openai/gpt-oss-20b` (`reasoning_effort="low"`) |
+| Container | Docker (`python:3.12-slim` + `uv`) |
 
-## Run the app
+## Repository Structure
 
-Node.js 24 is recommended for both projects. You'll also need npm and a browser with microphone access. Run the backend and frontend in separate terminals.
+```text
+AeroVoiceAI/
+├── AGENTS.md                       # Contributor & coding-agent guidelines
+├── README.md
+├── docs/
+│   ├── architecture.md             # System design and target architecture
+│   ├── roadmap.md                  # Milestone roadmap and acceptance criteria
+│   └── benchmarks/
+│       └── milestone-1-6.md        # Docker memory, CPU, and latency report
+├── backend/                        # FastAPI + Pipecat cloud voice backend
+│   ├── app/
+│   │   ├── config.py               # Typed pydantic-settings config
+│   │   ├── main.py                 # FastAPI app, lifespan, /health
+│   │   ├── session_manager.py      # Concurrency and duration guard
+│   │   ├── api/voice.py            # WebSocket /ws endpoint
+│   │   └── voice/
+│   │       ├── metrics.py          # Session/turn timing & generation state
+│   │       ├── pipeline.py         # Pipecat pipeline & shared Silero ONNX
+│   │       └── serializer.py       # Framed PCM + JSON control serializer
+│   ├── scripts/
+│   │   ├── smoke_voice.py          # Manual live WebSocket smoke test
+│   │   └── validate_lifecycle.py   # 12-cycle mocked lifecycle validator
+│   ├── tests/
+│   │   └── fixtures/audio/         # English 16 kHz PCM16 test fixtures
+│   ├── Dockerfile
+│   ├── .dockerignore
+│   ├── .env.example
+│   ├── pyproject.toml
+│   └── uv.lock
+└── frontend/                       # Next.js 16 voice client
+    ├── public/audio/capture-worklet.js
+    └── src/
+        ├── app/
+        ├── components/VoiceClient.tsx
+        ├── hooks/useVoiceSession.ts
+        └── lib/voice/              # Protocol, resampler, playback & tests
+```
 
-### Cloud mode
+## Prerequisites
 
-From the repository root, enter `backend` and install dependencies.
+- **Python 3.12** and [`uv`](https://docs.astral.sh/uv/)
+- **Node.js 20+** and `npm`
+- **Docker** (for container builds and resource-constrained testing)
+- API keys for **Deepgram** and **Groq**
 
-```sh
+## Setup
+
+### 1. Backend (`backend/`)
+
+```bash
 cd backend
-npm ci
+cp .env.example .env   # Fill in DEEPGRAM_API_KEY and GROQ_API_KEY
+uv sync --locked
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-Create `backend/.env` with your Deepgram and Groq credentials.
+Health check:
 
-```dotenv
-ENGINE_MODE=CLOUD
-DEEPGRAM_API_KEY=your_deepgram_key
-GROQ_API_KEY=your_groq_key
-PORT=3001
+```bash
+curl http://localhost:8000/health
 ```
 
-From `backend`, run `npm start`. The start script launches both TypeScript files through `tsx`, but `src/server.ts` is the process that listens for requests and attaches the orchestrator. To check the listener, visit [http://localhost:3001/api/health](http://localhost:3001/api/health). It returns `Server is awake!` without checking provider readiness.
+### 2. Frontend (`frontend/`)
 
-### Frontend for either mode
-
-From the repository root, enter `frontend` and install dependencies.
-
-```sh
+```bash
 cd frontend
-npm ci
+npm install
+# Set NEXT_PUBLIC_BACKEND_URL=http://localhost:8000 in frontend/.env
+npm run dev
 ```
 
-Create `frontend/.env.local` if the backend URL differs from the default shown below.
+Open `http://localhost:3000`, click **Connect**, and grant microphone permission.
 
-```dotenv
-NEXT_PUBLIC_BACKEND_URL=http://localhost:3001
+## Environment Configuration
+
+Copy `backend/.env.example` to `backend/.env` and configure values locally. Never commit `.env` files or expose backend keys in `NEXT_PUBLIC_*` variables.
+
+| Variable | Default | Description |
+|---|---|---|
+| `PORT` | `8000` | Backend HTTP/WebSocket port |
+| `FRONTEND_URL` | `http://localhost:3000` | Allowed CORS/WebSocket origin(s) |
+| `DEEPGRAM_API_KEY` | *(required)* | Deepgram STT/TTS API key |
+| `DEEPGRAM_STT_MODEL` | `nova-3` | STT model |
+| `DEEPGRAM_LANGUAGE` | `en` | STT language |
+| `DEEPGRAM_TTS_EN_MODEL` | `aura-asteria-en` | English TTS voice |
+| `GROQ_API_KEY` | *(required)* | Groq LLM API key |
+| `GROQ_MODEL` | `openai/gpt-oss-20b` | LLM model |
+| `ENABLE_INTERRUPTION` | `true` | Enable barge-in cancellation |
+| `ENABLE_VAD` | `false` | Enable server-side Silero VAD (set `true` for VAD barge-in) |
+| `VAD_CONFIDENCE` / `VAD_START_SECS` / `VAD_STOP_SECS` / `VAD_MIN_VOLUME` | `0.65` / `0.20` / `0.60` / `0.60` | Silero VAD parameters |
+| `MAX_CONCURRENT_SESSIONS` | `1` | Active voice session limit |
+| `MAX_SESSION_DURATION_SECONDS` | `180` | Maximum call length in seconds |
+| `NEXT_PUBLIC_BACKEND_URL` | `http://localhost:8000` | Frontend backend base URL (`frontend/.env`) |
+
+## Docker
+
+Build and run with a `512 MiB` / `0.1 vCPU` approximation:
+
+```bash
+docker build -t aerovoice-pipecat backend
+docker run --rm --name aero-bench --memory=512m --memory-swap=512m --cpus=0.1 \
+  --env-file backend/.env -e ENABLE_VAD=true -p 8000:8000 aerovoice-pipecat
 ```
 
-Run `npm run dev` in `frontend`, open [http://localhost:3000](http://localhost:3000), and choose **Connect & Allow Mic**. The browser converts an `http://` backend URL to `ws://`, or `https://` to `wss://`. For access outside localhost, use HTTPS for the frontend and a reachable WSS endpoint for the backend.
+Test fixtures, `.env` files, caches, and `.artifacts/` are excluded from the image by `backend/.dockerignore`.
 
-### Local mode
+## Testing
 
-Install the backend and frontend dependencies as above. Local mode requires a Python environment compatible with Faster-Whisper, an NVIDIA GPU with compatible CUDA and cuDNN libraries available to CTranslate2, Docker Compose, and a separately obtained llama.cpp server binary and compatible GGUF chat model. Initial dependency, image, and model downloads may require internet access. Start these services on the same host as the Node backend, which uses fixed loopback URLs.
+```bash
+# Backend unit & integration tests (offline, fail on RuntimeWarning)
+cd backend
+uv run pytest -W error::RuntimeWarning
+PYTHONPATH=. uv run python scripts/validate_lifecycle.py
 
-1. **Kokoro TTS on port 5050.** From `backend`, run `docker compose up -d kokoro-tts`. The Compose file maps port 5050 to the container's port 8880. The adapter calls `http://127.0.0.1:5050/v1/audio/speech` and requests raw PCM.
-2. **llama.cpp on port 8080.** With the binary on your path, run `llama-server -m path/to/model.gguf --host 127.0.0.1 --port 8080`. The adapter uses `http://127.0.0.1:8080/v1`. Choose the model when launching the server.
-3. **Faster-Whisper on port 8000.** From `python-backend`, create and activate a virtual environment, install the service dependencies, and run Uvicorn.
+# Manual live WebSocket smoke test (requires running server)
+uv run python scripts/smoke_voice.py \
+  --wav tests/fixtures/audio/turn1_en.wav \
+  --wav2 tests/fixtures/audio/turn2_en.wav \
+  --output .artifacts/audio/reply_24k.wav
 
-   ```sh
-   python -m venv .venv
-   ```
-
-   On Windows PowerShell activate it with `.\.venv\Scripts\Activate.ps1`. On Linux use `source .venv/bin/activate`.
-
-   ```sh
-   python -m pip install fastapi "uvicorn[standard]" faster-whisper numpy scipy
-   python -m uvicorn whisper_server:app --host 127.0.0.1 --port 8000
-   ```
-
-   The service loads `small.en` at startup and exposes `ws://127.0.0.1:8000/listen`. The code hardcodes CUDA and FP16.
-4. **Node backend.** Set `ENGINE_MODE=LOCAL` in `backend/.env` and retain `PORT=3001` if using the default frontend URL. Start it with `npm start` from `backend` and use the same frontend setup.
-
-## Document ingestion and retrieval
-
-The repository includes `backend/knowledge_base.pdf` and a precomputed `backend/local_vectors.json`. The live voice pipeline does not start the retrieval worker, query PostgreSQL, or add document excerpts to the LLM prompt. Both voice modes can run without `DATABASE_URL`.
-
-- `backend/scripts/ingest.ts` extracts text with `unpdf`, splits it into chunks of about 500 characters, and uses `Xenova/all-MiniLM-L6-v2` via Transformers.js to generate normalized 384-dimensional embeddings. It inserts the chunks into PostgreSQL's `DocumentChunk` table via Prisma and then rewrites `local_vectors.json`.
-- `backend/src/pipeline/ragWorker.ts` implements a Node worker-thread message handler. It reads the JSON cache, embeds a text query with the same model, compares vectors using cosine similarity, and returns the best match and its score.
-
-To run ingestion separately, set `DATABASE_URL` in `backend/.env` for a PostgreSQL database that supports `pgvector`, with the `vector` extension available. From `backend`, prepare the schema and generate the Prisma client before running the script.
-
-```sh
-npx prisma db push
-npx prisma generate
-npx tsx scripts/ingest.ts
+# Frontend tests, typecheck, lint & production build
+cd ../frontend
+npm run test:voice
+npx tsc --noEmit
+npm run lint
+npm run build
 ```
 
-The ingestion script may fetch the embedding model on first use. Each run inserts new rows and overwrites the JSON cache after the inserts complete. Re-running it against the same database can create duplicate chunks.
+## Measured Benchmark Highlights (Milestone 1.6)
 
-## Current limitations
+Tested in Docker under `--memory=512m --memory-swap=512m --cpus=0.1` (full report: [docs/benchmarks/milestone-1-6.md](docs/benchmarks/milestone-1-6.md)):
 
-- The orchestrator handles one response pipeline at a time per connection and drops turns received while that pipeline is busy. It does not interrupt synthesis or cancel audio already queued in the browser.
-- Local recognition uses fixed-size batches, so a long utterance can span multiple turns. The browser uses the deprecated `ScriptProcessorNode` API.
-- The interface shows connection status and offers disconnect and mute controls. The audio callback captures the mute state from connection time, so changing the button state does not reliably stop microphone transmission. The backend logs transcripts in both modes and text sent for synthesis in local mode. The frontend has no transcript view.
-- Conversation history grows for the lifetime of a connection and is discarded on disconnect. There is no persistence, application-level authentication, or rate limiting on the WebSocket.
-- Cloud mode sends microphone audio to Deepgram, conversation text to Groq, and reply text to Deepgram for synthesis. Local mode depends on the configured hardware and local services. The project specifies no measured latency or VRAM targets.
+- **5-minute live endurance call (`ENABLE_VAD=true`):** Peak memory `126.3 MiB`, `7/7` turns completed, `0` external sockets after disconnect.
+- **50-cycle controlled VAD isolation (post-fix, mocked providers):** Peak memory `121.65 MiB` (down from `221.10 MiB` pre-fix), post-warm-up growth `+0.043 MiB/cycle` (down from `+1.731 MiB/cycle`), `50.87%` average utilization of `0.1 vCPU`.
+- **5 live reconnects (post-fix):** `125.0 → 125.1 MiB` (`+0.1 MiB` total), warm `vad_initialized` `0.05–0.12 ms`, `0` leaked external sockets.
+- **Warm client first audio after speech end:** `1.67–1.81 s` (`turn_commit_to_first_audio` `572–690 ms`, internal `tts_to_sent` `~1.1 ms`).
 
-## Roadmap
+## Current Limitations
 
-- Barge-in with generation cancellation and interruption of queued playback.
-- A live transcript and token display in the browser.
-- Tool and function calling for external systems.
-- Dynamic endpointing that adjusts to the conversation.
+- English-only pipeline; no user authentication, tenant isolation, RAG, or business tools yet.
+- Single Uvicorn worker, `MAX_CONCURRENT_SESSIONS=1`.
+- First cold-start `session_ready` under `0.1 vCPU` takes `~16 s` (warm reconnects take `12–100 ms`).
+- Not yet deployed or validated on Render Free.
+- `pipecat-ai` is pinned to `1.19.0` because shared ONNX session reuse touches internal Silero fields guarded by regression tests.
+
+## Documentation
+
+- [Roadmap](docs/roadmap.md)
+- [Architecture](docs/architecture.md)
+- [Milestone 1.6 Benchmark Report](docs/benchmarks/milestone-1-6.md)
+- [Agent & Contributor Guidelines](AGENTS.md)
