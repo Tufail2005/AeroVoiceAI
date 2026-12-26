@@ -90,15 +90,62 @@ class _TrackingProvider:
 
 
 def _settings(**overrides: Any) -> Settings:
+    import time, uuid, jwt
+    from app.voice.pipeline import AgentConfig
+
+    _ = (time, uuid, jwt, AgentConfig)
     base: dict[str, Any] = {
         "frontend_url": "http://localhost:3000",
         "deepgram_api_key": "dg-test",
         "groq_api_key": "groq-test",
+        "supabase_url": "https://example.supabase.co",
+        "supabase_jwt_secret": "m15-test-hs256-secret-32-bytes-long!",
         "max_concurrent_sessions": 1,
         "max_session_duration_seconds": 5,
     }
     base.update(overrides)
     return Settings(_env_file=None, **base)
+
+
+def _m15_auth_frame() -> str:
+    import time, uuid, jwt
+
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "sub": str(uuid.uuid4()),
+            "aud": "authenticated",
+            "iss": "https://example.supabase.co/auth/v1",
+            "iat": now - 5,
+            "exp": now + 3600,
+        },
+        "m15-test-hs256-secret-32-bytes-long!",
+        algorithm="HS256",
+    )
+    return json.dumps(
+        {
+            "type": "authenticate",
+            "access_token": token,
+            "agent_id": str(uuid.uuid4()),
+        }
+    )
+
+
+async def _m15_agent_loader(_db: Any, _user: Any, agent_id: Any) -> Any:
+    import uuid
+    from app.voice.pipeline import AgentConfig
+
+    return (
+        AgentConfig(
+            agent_id=str(agent_id),
+            organization_id=str(uuid.uuid4()),
+            name="M1.5 Test Agent",
+            system_prompt="You are a test agent.",
+            greeting_message=None,
+            voice_id="aura-asteria-en",
+        ),
+        None,
+    )
 
 
 def _bundle(
@@ -171,8 +218,10 @@ def test_ws_provider_failures_return_sanitized_error_and_release_capacity(
 
     app = create_app(_settings())
     with TestClient(app) as client:
+        app.state.agent_loader = _m15_agent_loader
         app.state.voice_pipeline_factory = factory
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_m15_auth_frame())
             err = json.loads(ws.receive_text())
             assert err["type"] == "error"
             assert err["code"] == expected_code
@@ -206,13 +255,16 @@ def test_reconnect_after_failure_has_clean_context_and_capacity() -> None:
 
     app = create_app(_settings())
     with TestClient(app) as client:
+        app.state.agent_loader = _m15_agent_loader
         app.state.voice_pipeline_factory = factory
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws1:
+            ws1.send_text(_m15_auth_frame())
             err = json.loads(ws1.receive_text())
             assert err["code"] == "provider_unavailable"
             assert json.loads(ws1.receive_text())["type"] == "session_end"
 
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws2:
+            ws2.send_text(_m15_auth_frame())
             end = json.loads(ws2.receive_text())
             assert end["type"] == "session_end"
             assert end["reason"] == "completed"
@@ -236,10 +288,12 @@ def test_abrupt_client_disconnect_and_init_failure_never_leak_capacity() -> None
 
     app = create_app(_settings())
     with TestClient(app) as client:
+        app.state.agent_loader = _m15_agent_loader
         app.state.voice_pipeline_factory = factory
 
         # 1) Init failure
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_m15_auth_frame())
             err = json.loads(ws.receive_text())
             assert err["code"] == "provider_unavailable"
             assert "dg_secret" not in err["message"]
@@ -247,6 +301,7 @@ def test_abrupt_client_disconnect_and_init_failure_never_leak_capacity() -> None
 
         # 2) Immediate abrupt disconnect
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_m15_auth_frame())
             ws.close()
         assert client.get("/health").json()["active_sessions"] == 0
 
@@ -328,8 +383,10 @@ def test_shutdown_during_active_session_rejects_new_and_releases_cleanly() -> No
         return _bundle(kwargs["session_id"])
 
     with TestClient(app) as client:
+        app.state.agent_loader = _m15_agent_loader
         app.state.voice_pipeline_factory = factory
-        with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}):
+        with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_m15_auth_frame())
             assert client.get("/health").json()["active_sessions"] == 1
         assert client.get("/health").json()["active_sessions"] == 0
 

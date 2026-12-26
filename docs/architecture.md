@@ -187,15 +187,22 @@ sequenceDiagram
 
 ---
 
-## 7. Multi-tenancy and authorization (Milestone 2+)
+## 7. Multi-tenancy and authorization (Milestone 2 — Complete locally; live Supabase verified)
 
-- **Ownership model:** Each organization has one owner (a Supabase Auth user). Two synthetic owner accounts are used for verification (dental clinic and real estate agency).
-- **Authentication:** Browser signs in with Supabase Auth and passes a short-lived JWT to FastAPI REST endpoints and the WebSocket handshake.
-- **Authorization:**
-  - FastAPI verifies the JWT signature and resolves the caller's `organization_id` server-side.
-  - Re-verify agent ownership on every WebSocket session open, document upload/delete, and tool execution.
-  - **Defense in depth:** Enable Supabase Row-Level Security (RLS) on all tenant tables and private storage buckets (`documents/{organization_id}/{document_id}/...`).
-- **Isolation:** Prompts, transcripts, retrieved chunks, and allowlisted tools are loaded per session and never shared across agents or organizations.
+- **Ownership model:** Each organization has one owner (`organizations.owner_id`, referencing `auth.users(id) ON DELETE CASCADE` on Supabase). Every voice agent belongs to one organization (`agents.organization_id`, `ON DELETE CASCADE`). Two synthetic owner accounts are used for verification (dental clinic and real estate agency).
+- **Authentication:** Browser signs in with Supabase Auth and sends a short-lived JWT (`Authorization: Bearer <token>`) to FastAPI REST endpoints (`/api/*`) and in the initial WebSocket `authenticate` JSON frame (`{"type":"authenticate","access_token":"...","agent_id":"..."}`). FastAPI verifies asymmetric JWT signatures (`ES256`/`RS256`/`EdDSA`) via Supabase JWKS (`{SUPABASE_URL}/auth/v1/.well-known/jwks.json`) with TTL caching and single refresh on key rotation (optional `HS256` fallback only when `SUPABASE_JWT_SECRET` is set).
+- **Database roles:**
+  - `MIGRATION_DATABASE_URL` (privileged role) is used **only** for Alembic migrations (`uv run alembic upgrade head`) and role provisioning (`backend/scripts/provision_runtime_role.sql`). It is excluded from the application runtime container.
+  - `DATABASE_URL` connects as `aerovoice_runtime` (`LOGIN`, `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOREPLICATION`, `NOBYPASSRLS`, `NOINHERIT`), with only `USAGE` on `public` and `SELECT, INSERT, UPDATE, DELETE` on `public.organizations` and `public.agents`. Direct privileges for `PUBLIC`, `anon`, and `authenticated` are revoked.
+- **Transaction-local identity & RLS enforcement:** Every authenticated request calls `set_transaction_identity(session, user_id)`, which executes `set_config('app.current_user_id', :uid, true)` and `set_config('request.jwt.claims', :claims, true)`. Because `is_local = true`, PostgreSQL automatically clears both settings on commit or rollback, preventing tenant leakage across pooled connections. Missing or empty identity evaluates to `NULL` and fails closed under RLS.
+- **Authenticated WebSocket & dynamic `AgentConfig` lifecycle:**
+  1. `GET /ws` validates `Origin` (and TLS in `staging`/`production`), accepts the upgrade, and waits for the first JSON `authenticate` message within `WS_AUTH_TIMEOUT_SECONDS`.
+  2. JWT verification and agent ownership/active-status checks run **before** any paid provider connection or concurrency slot is acquired.
+  3. The agent row is loaded into an immutable `AgentConfig` snapshot inside a short transaction; the SQLAlchemy session and DB connection are **closed before** building the Pipecat pipeline or streaming audio.
+  4. `SessionManager` tracks the active `agent_id` (preventing deletion of an in-use agent with HTTP 409) and enforces `MAX_CONCURRENT_SESSIONS=1`.
+  5. `session_ready` includes `agent_id`, `agent_name`, and `voice_id`. Optional static `greeting_message` is queued once via `TTSSpeakFrame` (no LLM request required) and respects interruption.
+- **Driver & pool tuning:** `asyncpg` uses `statement_cache_size=0` and `prepared_statement_cache_size=0` (Supavisor transaction-pooler compatible), SSL for non-local hosts, automatic percent-encoding of special characters in database credentials, and bounded pooling (`pool_size=2`, `max_overflow=1`, `pool_timeout=5`, `pool_pre_ping=True`).
+- **Isolation:** Prompts, greetings, voice IDs, transcripts, and (in M3/M5) retrieved chunks and allowlisted tools are loaded per session and never shared across agents or organizations.
 
 ---
 

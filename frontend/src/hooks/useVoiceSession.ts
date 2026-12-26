@@ -21,6 +21,11 @@ import {
   type TranscriptEntry,
 } from "@/lib/voice/protocol";
 
+export interface VoiceSessionOptions {
+  accessToken?: string | null;
+  agentId?: string | null;
+}
+
 export interface VoiceSessionState {
   connectionState: ConnectionState;
   isMuted: boolean;
@@ -52,7 +57,14 @@ function getAudioContextConstructor(): typeof AudioContext | null {
  * Manages a single real-time bidirectional voice session over WebSocket using
  * AudioWorklet capture (16 kHz PCM16 LE) and managed Web Audio playback (24 kHz PCM16 LE).
  */
-export function useVoiceSession(): VoiceSessionState {
+export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionState {
+  const accessToken = options?.accessToken ?? null;
+  const agentId = options?.agentId ?? null;
+  const accessTokenRef = useRef<string | null>(accessToken);
+  const agentIdRef = useRef<string | null>(agentId);
+  accessTokenRef.current = accessToken;
+  agentIdRef.current = agentId;
+
   const [connectionState, setConnectionState] =
     useState<ConnectionState>("idle");
   const [isMuted, setIsMuted] = useState(false);
@@ -330,7 +342,20 @@ export function useVoiceSession(): VoiceSessionState {
       return;
     }
 
-    // Validate backend URL before requesting microphone permissions.
+    // Validate backend URL and authentication inputs before requesting microphone permissions.
+    const currentToken = accessTokenRef.current;
+    const currentAgentId = agentIdRef.current;
+    if (!currentToken) {
+      setErrorMessage("Please sign in before starting a voice conversation.");
+      setStateSafe("error");
+      return;
+    }
+    if (!currentAgentId) {
+      setErrorMessage("Please select an active voice agent first.");
+      setStateSafe("error");
+      return;
+    }
+
     let wsUrl: string;
     try {
       const rawBackendUrl =
@@ -579,6 +604,23 @@ export function useVoiceSession(): VoiceSessionState {
 
     socket.onopen = () => {
       if (!lifecycle.handleSocketOpen(activeToken)) return;
+      // Send authentication frame immediately before streaming any audio.
+      try {
+        socket.send(
+          JSON.stringify({
+            type: "authenticate",
+            access_token: currentToken,
+            agent_id: currentAgentId,
+          }),
+        );
+      } catch {
+        receivedTerminalError = true;
+        releaseResources({
+          nextState: "error",
+          error: "Unable to authenticate voice session. Please reconnect.",
+        });
+        return;
+      }
       devLog("ws_opened", {
         elapsedSinceClickMs:
           timingsRef.current.connectClickedAt !== null
@@ -820,6 +862,21 @@ export function useVoiceSession(): VoiceSessionState {
       }
     };
   }, [releaseResources, setStateSafe]);
+
+  // Terminate active session immediately on sign-out or when switching agents.
+  const prevAgentIdRef = useRef<string | null>(agentId);
+  useEffect(() => {
+    const agentChanged = prevAgentIdRef.current !== agentId;
+    prevAgentIdRef.current = agentId;
+    const state = connectionStateRef.current;
+    if (
+      (agentChanged || !accessToken) &&
+      state !== "idle" &&
+      state !== "error"
+    ) {
+      releaseResources({ nextState: "idle" });
+    }
+  }, [agentId, accessToken, releaseResources]);
 
   // Clean up on unmount and page navigation.
   useEffect(() => {

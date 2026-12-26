@@ -22,18 +22,24 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy import select
 from starlette.websockets import WebSocketState
 
+from app.auth import AuthError, AuthenticatedUser, JWTVerifier
 from app.config import Settings
+from app.db.models import Agent, Organization
+from app.db.session import DatabaseManager, set_transaction_identity
 from app.session_manager import (
     SessionLimitError,
     SessionManager,
     SessionShuttingDownError,
 )
+from app.voice.agent_config import AgentConfig
 from app.voice.metrics import SessionMetrics
 from app.voice.serializer import (
     AUDIO_FRAMING,
@@ -47,11 +53,14 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 CLEANUP_TIMEOUT_SECONDS = 5.0
+MAX_PENDING_AUTH_CONNECTIONS = 8
 WS_POLICY_VIOLATION = 1008
 WS_GOING_AWAY = 1001
 WS_INTERNAL_ERROR = 1011
 WS_TRY_AGAIN_LATER = 1013
 WS_NORMAL_CLOSURE = 1000
+
+_pending_auth_semaphore = asyncio.Semaphore(MAX_PENDING_AUTH_CONNECTIONS)
 
 
 async def _send_json_safe(websocket: WebSocket, payload: dict[str, Any]) -> None:
@@ -238,9 +247,244 @@ async def _cleanup_bundle(
     return pipeline_ms, provider_ms
 
 
+async def _load_authorized_agent(
+    db: DatabaseManager,
+    user: AuthenticatedUser,
+    agent_id: uuid.UUID,
+) -> tuple[AgentConfig | None, str | None]:
+    """Load an immutable snapshot of an active agent owned by ``user`` in a short transaction.
+
+    Returns ``(agent_config, error_code)``. Always closes the DB session before returning
+    so no connection or transaction is held during voice streaming.
+    """
+    if not db.is_configured:
+        return None, "database_unavailable"
+
+    session_factory = db.session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            await set_transaction_identity(session, user.user_id)
+            result = await session.execute(
+                select(Agent)
+                .join(Organization, Organization.id == Agent.organization_id)
+                .where(Agent.id == agent_id, Organization.owner_id == user.user_id)
+            )
+            agent = result.scalar_one_or_none()
+            if agent is None:
+                return None, "agent_not_found"
+            if not agent.is_active:
+                return None, "agent_inactive"
+            snapshot = AgentConfig(
+                agent_id=str(agent.id),
+                organization_id=str(agent.organization_id),
+                name=agent.name,
+                system_prompt=agent.system_prompt,
+                greeting_message=agent.greeting_message,
+                voice_id=agent.voice_id,
+            )
+    return snapshot, None
+
+
+async def _authenticate_websocket(
+    websocket: WebSocket,
+    settings: Settings,
+) -> tuple[AuthenticatedUser, AgentConfig] | None:
+    """Validate initial JSON auth frame, JWT, and agent ownership before allocating providers."""
+    try:
+        async with asyncio.timeout(settings.ws_auth_timeout_seconds):
+            message = await websocket.receive()
+    except WebSocketDisconnect:
+        return None
+    except TimeoutError:
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="auth_timeout",
+                message="Authentication timed out. Please reconnect.",
+                retryable=True,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Auth timeout")
+        return None
+
+    if message.get("type") == "websocket.disconnect":
+        return None
+
+    if message.get("bytes") is not None:
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="auth_required",
+                message="Authentication is required before sending audio.",
+                retryable=False,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Auth required")
+        return None
+
+    raw_text = message.get("text")
+    if not isinstance(raw_text, str) or len(raw_text.encode("utf-8")) > settings.max_ws_message_bytes:
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="invalid_auth_message",
+                message="Invalid authentication message.",
+                retryable=False,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Invalid auth")
+        return None
+
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError:
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="invalid_auth_message",
+                message="Malformed authentication message.",
+                retryable=False,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Invalid auth")
+        return None
+
+    if not isinstance(payload, dict) or payload.get("type") != "authenticate":
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="auth_required",
+                message="First message must be an authenticate request.",
+                retryable=False,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Auth required")
+        return None
+
+    access_token = payload.get("access_token")
+    raw_agent_id = payload.get("agent_id")
+    if not isinstance(access_token, str) or not access_token.strip():
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="invalid_token",
+                message="Authentication token is required.",
+                retryable=False,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Invalid token")
+        return None
+
+    if not isinstance(raw_agent_id, str):
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="invalid_agent_id",
+                message="A valid agent_id UUID is required.",
+                retryable=False,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Invalid agent_id")
+        return None
+
+    try:
+        agent_id = uuid.UUID(raw_agent_id.strip())
+    except ValueError:
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="invalid_agent_id",
+                message="A valid agent_id UUID is required.",
+                retryable=False,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Invalid agent_id")
+        return None
+
+    verifier: JWTVerifier = websocket.app.state.jwt_verifier
+    try:
+        user = await verifier.verify_token(access_token.strip())
+    except AuthError as exc:
+        logger.warning("ws_auth_rejected", extra={"reason": exc.code})
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code=exc.code,
+                message=exc.message,
+                retryable=exc.status_code == 503,
+            ),
+        )
+        close_code = WS_INTERNAL_ERROR if exc.status_code == 503 else WS_POLICY_VIOLATION
+        await _close_ws_safe(websocket, code=close_code, reason=exc.code)
+        return None
+
+    agent_loader: Callable[
+        [DatabaseManager, AuthenticatedUser, uuid.UUID],
+        Awaitable[tuple[AgentConfig | None, str | None]],
+    ] = getattr(websocket.app.state, "agent_loader", _load_authorized_agent)
+    db: DatabaseManager = websocket.app.state.db
+    try:
+        agent_config, err_code = await agent_loader(db, user, agent_id)
+    except Exception as exc:
+        logger.error("ws_agent_load_error", extra={"exception_type": type(exc).__name__})
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="database_unavailable",
+                message="Unable to load agent configuration.",
+                retryable=True,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_INTERNAL_ERROR, reason="Database error")
+        return None
+
+    if err_code is not None or agent_config is None:
+        code = err_code or "agent_not_found"
+        msg = {
+            "database_unavailable": "Database is not configured.",
+            "agent_not_found": "Agent not found or access denied.",
+            "agent_inactive": "This agent is currently inactive. Activate it to start a conversation.",
+        }.get(code, "Agent access denied.")
+        close_code = WS_INTERNAL_ERROR if code == "database_unavailable" else WS_POLICY_VIOLATION
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code=code,
+                message=msg,
+                retryable=code == "database_unavailable",
+            ),
+        )
+        await _close_ws_safe(websocket, code=close_code, reason=code)
+        return None
+
+    return user, agent_config
+
+
 @router.websocket("/ws")
 async def voice_websocket(websocket: WebSocket) -> None:
-    """Handle one bidirectional English voice session over WebSocket."""
+    """Handle one authenticated bidirectional English voice session over WebSocket."""
     settings: Settings = websocket.app.state.settings
     manager: SessionManager = websocket.app.state.session_manager
     pipeline_factory: Callable[..., Any] = getattr(
@@ -253,7 +497,24 @@ async def voice_websocket(websocket: WebSocket) -> None:
         await websocket.close(code=WS_POLICY_VIOLATION, reason="Origin not allowed")
         return
 
+    # Require secure transport outside local development/test.
+    scheme = websocket.headers.get("x-forwarded-proto") or websocket.url.scheme
+    if settings.app_env in ("staging", "production") and scheme.lower() not in ("wss", "https"):
+        logger.warning("ws_insecure_transport_rejected", extra={"scheme": scheme})
+        await websocket.close(code=WS_POLICY_VIOLATION, reason="TLS required")
+        return
+
+    if _pending_auth_semaphore.locked():
+        await websocket.close(code=WS_TRY_AGAIN_LATER, reason="Server busy")
+        return
+
     await websocket.accept()
+
+    async with _pending_auth_semaphore:
+        auth_result = await _authenticate_websocket(websocket, settings)
+    if auth_result is None:
+        return
+    user, agent_config = auth_result
 
     try:
         settings.validate_provider_credentials()
@@ -277,15 +538,22 @@ async def voice_websocket(websocket: WebSocket) -> None:
         async with manager.acquire(
             duration_seconds=settings.max_session_duration_seconds,
             enforce_duration=False,
+            agent_id=agent_config.agent_id,
         ) as handle:
             session_id = handle.session_id
             released_session_id = session_id
             metrics = SessionMetrics(session_id=session_id)
-            metrics.log_event("session_initialization_started")
+            metrics.log_event(
+                "session_initialization_started",
+                organization_id=agent_config.organization_id,
+                agent_id=agent_config.agent_id,
+                user_id=str(user.user_id),
+            )
             bundle: Any = None
             end_reason = "completed"
             close_code = WS_NORMAL_CLOSURE
             end_requested = False
+            greeting_sent = False
             background_tasks: set[asyncio.Task[Any]] = set()
             error_event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
 
@@ -335,6 +603,7 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     websocket=websocket,
                     session_id=session_id,
                     settings=settings,
+                    agent_config=agent_config,
                     metrics=metrics,
                     on_serializer_error=_on_serializer_error,
                     on_end_session=_on_end_session,
@@ -360,9 +629,18 @@ async def voice_websocket(websocket: WebSocket) -> None:
                             audio_in_sample_rate=AUDIO_IN_SAMPLE_RATE,
                             audio_out_sample_rate=AUDIO_OUT_SAMPLE_RATE,
                             interruption_enabled=settings.enable_interruption,
+                            agent_id=agent_config.agent_id,
+                            agent_name=agent_config.name,
+                            voice_id=agent_config.voice_id,
                         )
                     )
                 )
+
+                if agent_config.greeting_message and not greeting_sent:
+                    greeting_sent = True
+                    from app.voice.pipeline import queue_greeting_speech
+
+                    await queue_greeting_speech(bundle, agent_config.greeting_message)
 
                 async with asyncio.timeout(settings.max_session_duration_seconds):
                     await bundle.runner.run(bundle.task)

@@ -51,6 +51,8 @@ class GenerationRecord:
     spoken_text: str = ""
     final_transcript_at: float | None = None
     turn_committed_at: float | None = None
+    vad_enabled: bool = False
+    vad_speech_stopped_at: float | None = None
     llm_request_started_at: float | None = None
     llm_first_token_at: float | None = None
     llm_completed_at: float | None = None
@@ -84,6 +86,31 @@ class GenerationRecord:
         """True while generating, synthesizing, transmitting, or awaiting browser playback ack."""
         return not self.is_terminal
 
+    def _resolve_latency_statuses(
+        self, valid_first_audio_sent: float | None
+    ) -> tuple[str, str]:
+        if not self.vad_enabled:
+            return "unavailable_no_vad", "unavailable_no_speech_end_signal"
+        if self.vad_speech_stopped_at is None:
+            return "unavailable_no_vad_stop_signal", "unavailable_no_vad_stop_signal"
+
+        if self.final_transcript_at is None:
+            stt_status = "unavailable_no_final_transcript"
+        elif self.final_transcript_at < self.vad_speech_stopped_at:
+            stt_status = "unavailable_final_transcript_before_vad_stop"
+        else:
+            stt_status = "measured_from_vad_stop"
+
+        if valid_first_audio_sent is None:
+            e2e_status = "unavailable_no_audio_sent"
+        elif valid_first_audio_sent < self.vad_speech_stopped_at:
+            e2e_status = "unavailable_audio_sent_before_vad_stop"
+        else:
+            # Server-side WebSocket send measured from VAD stop, not physical speech end or browser playback.
+            e2e_status = "server_tx_from_vad_stop_only"
+
+        return stt_status, e2e_status
+
     def summary(self) -> dict[str, object]:
         """Compute measurable durations without attributing unverified events."""
         tts_ttfb = (
@@ -101,6 +128,9 @@ class GenerationRecord:
             )
             else None
         )
+        stt_status, e2e_status = self._resolve_latency_statuses(valid_first_audio_sent)
+        self.stt_latency_status = stt_status
+        self.end_to_end_status = e2e_status
         return {
             "session_id": self.session_id,
             "turn_id": self.turn_id,
@@ -123,9 +153,12 @@ class GenerationRecord:
             "turn_commit_to_first_audio_ms": _ms(
                 self.turn_committed_at, valid_first_audio_sent
             ),
+            "vad_stop_to_first_audio_sent_ms": _ms(
+                self.vad_speech_stopped_at, valid_first_audio_sent
+            ),
             "turn_duration_ms": _ms(self.turn_committed_at, self.completed_at),
-            "stt_latency_status": self.stt_latency_status,
-            "end_to_end_status": self.end_to_end_status,
+            "stt_latency_status": stt_status,
+            "end_to_end_status": e2e_status,
         }
 
 
@@ -158,6 +191,7 @@ class SessionMetrics:
     """Tracks lifecycle, explicit turn/generation ownership, and timing for one session."""
 
     session_id: str
+    vad_enabled: bool = False
     session_created_at: float = field(default_factory=time.perf_counter)
     pipeline_built_at: float | None = None
     session_ready_at: float | None = None
@@ -173,6 +207,7 @@ class SessionMetrics:
     _user_turn_timestamps: dict[int, tuple[float | None, float | None]] = field(
         default_factory=dict
     )
+    _vad_stop_timestamps: dict[int, float] = field(default_factory=dict)
     _generations: dict[int, GenerationRecord] = field(default_factory=dict)
     _active_llm_gen_id: int | None = None
     _active_tts_gen_id: int | None = None
@@ -564,6 +599,7 @@ class SessionMetrics:
             for tid in list(self._user_turn_timestamps)[:overflow]:
                 if tid != self._active_user_turn_id:
                     self._user_turn_timestamps.pop(tid, None)
+                    self._vad_stop_timestamps.pop(tid, None)
         if len(self._tts_context_to_gen) > MAX_COMPLETED_RECORDS * 2:
             overflow = len(self._tts_context_to_gen) - MAX_COMPLETED_RECORDS * 2
             for ctx_id in list(self._tts_context_to_gen)[:overflow]:
@@ -656,6 +692,9 @@ class SessionMetrics:
         self._generation_counter += 1
         gen_id = self._generation_counter
         final_at, committed_at = self._user_turn_timestamps.get(turn_id, (None, None))
+        vad_stopped_at = (
+            self._vad_stop_timestamps.get(turn_id) if self.vad_enabled else None
+        )
         rec = GenerationRecord(
             session_id=self.session_id,
             turn_id=turn_id,
@@ -663,6 +702,8 @@ class SessionMetrics:
             user_message_ref=user_message_ref,
             final_transcript_at=final_at,
             turn_committed_at=committed_at,
+            vad_enabled=self.vad_enabled,
+            vad_speech_stopped_at=vad_stopped_at,
         )
         self._generations[gen_id] = rec
         self._active_llm_gen_id = gen_id
@@ -758,6 +799,13 @@ class SessionMetrics:
             return self._active_tts_gen_id
         return self._active_llm_gen_id
 
+    def mark_vad_speech_stopped(self, turn_id: int | None = None) -> int:
+        tid = turn_id if turn_id is not None else self.ensure_user_turn()
+        if tid not in self._vad_stop_timestamps:
+            self._vad_stop_timestamps[tid] = time.perf_counter()
+        self._log("vad_speech_stopped", turn_id=tid)
+        return tid
+
     def mark_final_transcript(self, turn_id: int | None = None) -> int:
         tid = turn_id if turn_id is not None else self.ensure_user_turn()
         now = time.perf_counter()
@@ -800,12 +848,15 @@ class SessionMetrics:
             self._latest_committed_turn_id = None
         if status == "abandoned":
             self._user_turn_timestamps.pop(turn_id, None)
+            self._vad_stop_timestamps.pop(turn_id, None)
             self._log("user_turn_abandoned", turn_id=turn_id, reason=reason or "abandoned")
         elif status == "suppressed":
             self._user_turn_timestamps.pop(turn_id, None)
+            self._vad_stop_timestamps.pop(turn_id, None)
             self._log("user_turn_suppressed", turn_id=turn_id, reason=reason or "suppressed")
         elif status == "cancelled":
             self._user_turn_timestamps.pop(turn_id, None)
+            self._vad_stop_timestamps.pop(turn_id, None)
             self._log("user_turn_cancelled", turn_id=turn_id, reason=reason or "cancelled")
         self._evict_old_turns()
 

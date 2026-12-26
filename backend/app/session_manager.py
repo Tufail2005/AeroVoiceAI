@@ -31,6 +31,7 @@ class SessionHandle:
     started_at: float
     max_duration_seconds: float
     task: asyncio.Task[object] | None = None
+    agent_id: str | None = None
 
 
 class SessionManager:
@@ -67,12 +68,17 @@ class SessionManager:
     def is_shutting_down(self) -> bool:
         return self._shutting_down
 
+    def is_agent_active(self, agent_id: str) -> bool:
+        """Return True if any active voice session is currently using ``agent_id``."""
+        return any(handle.agent_id == agent_id for handle in self._sessions.values())
+
     @asynccontextmanager
     async def acquire(
         self,
         *,
         duration_seconds: float | None = None,
         enforce_duration: bool = True,
+        agent_id: str | None = None,
     ) -> AsyncIterator[SessionHandle]:
         """Acquire a session slot, enforce max duration, and always release on exit."""
         limit = (
@@ -96,6 +102,7 @@ class SessionManager:
                 started_at=time.monotonic(),
                 max_duration_seconds=limit,
                 task=asyncio.current_task(),
+                agent_id=agent_id,
             )
             self._sessions[session_id] = handle
 

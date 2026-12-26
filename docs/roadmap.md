@@ -38,7 +38,7 @@ AeroVoiceAI will let organizations configure voice agents with their own prompts
   - **1.6** Resource-constrained Docker benchmarking — five-minute call, 30/50-cycle VAD-on vs VAD-off memory isolation, shared stateless Silero ONNX session fix, 5 live reconnects, and Node.js comparison. *(Completed — see [docs/benchmarks/milestone-1-6.md](benchmarks/milestone-1-6.md))*
   - **1.7** Backend migration, cold-start reliability and repository consolidation *(Completed locally)* — checkpoint commit, legacy archive, `cloud-backend/` → `backend/` migration, Pipecat version pin, separate handshake/`session_ready` timeouts (unified via `createConnectionLifecycle()`), startup prewarm evaluation, and documentation update.
 
-> **Next target:** Milestone 2 (Organization isolation and agent configuration). Actual Render Free deployment validation remains pending.
+> **Next target:** Milestone 3 (Document ingestion and grounded answers). Actual Render Free deployment validation remains scheduled for Milestone 7.
 
 For a local approximation of the target limits, run the built image with the following settings. Keep the environment file out of Git.
 
@@ -51,16 +51,17 @@ docker stats aero-bench
 
 **Backend selection** — Target peak memory below 450 MB under container memory and CPU throttling (including Silero VAD resource feasibility testing), stable playback and no accumulating sockets. Validate these targets on Render. Legacy backends remain preserved until feasibility is confirmed. If Pipecat exceeds the resource budget, retain the Node.js cloud orchestrator and run Silero in the browser if needed. Deploy only one backend.
 
-## 2. Organization isolation and agent configuration
+## 2. Organization isolation and agent configuration *(complete locally; live Supabase verified)*
 
-- [ ] Add Supabase sign-in and migrations for organizations, agents and session ownership. Give each organization one owner. Create two synthetic organizations under different accounts.
-- [ ] Apply row-level security to tenant data and private storage. Derive access from the authenticated owner. Check agent ownership again when opening a voice session or running a tool.
-- [ ] Implement create, edit and select agent endpoints. Store name, prompt, greeting, voice, assigned documents and allowed tools. Use seed data or an API client until the dashboard is ready.
-- [ ] Load settings for each new call. Keep the prompt, transcript, retrieved context and tool permissions separate across agents.
+- [x] Add Supabase sign-in (`@supabase/supabase-js`) and Alembic migrations (`0001_organizations_and_agents`) for single-owner `organizations` and `agents`.
+- [x] Apply row-level security (`app.current_user_id` transaction-local identity) and least-privileged `aerovoice_runtime` role provisioning; revoke direct `PUBLIC`/`anon`/`authenticated` table grants. Re-verify agent ownership and active status on every WebSocket session open.
+- [x] Implement authenticated `GET /api/me`, `GET /api/voices`, `GET/POST/PATCH /api/organizations`, and `GET/POST/PATCH/DELETE /api/agents` endpoints with strict Pydantic validation and server-controlled English voice allowlist.
+- [x] Load immutable `AgentConfig` snapshots per call (closing DB session before streaming), compose platform voice rules with agent system prompts, and speak optional static greetings once via `TTSSpeakFrame` without invoking the LLM.
+- [x] Verify end-to-end against live dedicated Supabase project (`DATABASE_URL` configured as `aerovoice_runtime`) and two real Supabase accounts.
 
 **Pass when** changing an agent’s prompt affects its next call without redeployment, and the other owner cannot read, change or connect to that agent using its ID.
 
-## 3. Document ingestion and grounded answers
+## 3. Document ingestion and grounded answers *(next development target)*
 
 - [ ] Limit uploads to small demo files, initially 5 MB and 10 PDF pages. Save originals privately. Track processing, ready and failed states. Process one file at a time and allow manual retry.
 - [ ] Read TXT directly and extract digital PDF text with pdfplumber. Use Gemini 3.5 Flash-Lite for the pricing table or difficult pages if quota permits. Check extracted prices against the source document before indexing. Flag unreadable rows instead of guessing.

@@ -13,13 +13,56 @@ import json
 import os
 import time
 import tracemalloc
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
+import jwt
 from starlette.testclient import TestClient
 
 from app.config import Settings
 from app.main import create_app
+from app.voice.pipeline import AgentConfig
+
+_TEST_JWT_SECRET = "lifecycle-validation-hs256-secret-32b!"
+_TEST_SUPABASE_URL = "https://example.supabase.co"
+_TEST_AGENT_ID = uuid.uuid4()
+
+
+def _make_auth_frame() -> str:
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "sub": str(uuid.uuid4()),
+            "aud": "authenticated",
+            "iss": f"{_TEST_SUPABASE_URL}/auth/v1",
+            "iat": now - 5,
+            "exp": now + 3600,
+        },
+        _TEST_JWT_SECRET,
+        algorithm="HS256",
+    )
+    return json.dumps(
+        {
+            "type": "authenticate",
+            "access_token": token,
+            "agent_id": str(_TEST_AGENT_ID),
+        }
+    )
+
+
+async def _mock_agent_loader(_db: Any, _user: Any, agent_id: uuid.UUID) -> Any:
+    return (
+        AgentConfig(
+            agent_id=str(agent_id),
+            organization_id=str(uuid.uuid4()),
+            name="Lifecycle Test Agent",
+            system_prompt="You are a concise voice assistant.",
+            greeting_message=None,
+            voice_id="aura-asteria-en",
+        ),
+        None,
+    )
 
 
 class _StubTask:
@@ -94,6 +137,8 @@ def main() -> None:
         frontend_url="http://localhost:3000",
         deepgram_api_key="dg-mock",
         groq_api_key="groq-mock",
+        supabase_url=_TEST_SUPABASE_URL,
+        supabase_jwt_secret=_TEST_JWT_SECRET,
         max_concurrent_sessions=1,
         max_session_duration_seconds=1,
     )
@@ -143,26 +188,31 @@ def main() -> None:
     print(f"Starting 12-cycle validation (traced_mem={mem_before_kb / 1024:.1f} KiB, rss_mb={_rss_mb()})")
 
     with TestClient(app) as client:
+        app.state.agent_loader = _mock_agent_loader
         app.state.voice_pipeline_factory = factory
         for idx, scenario in enumerate(scenarios, start=1):
             current_scenario = scenario
             t0 = time.perf_counter()
             if scenario == "concurrent_reject":
                 with client.websocket_connect("/ws", headers=headers) as ws1:
+                    ws1.send_text(_make_auth_frame())
                     init_ms = (time.perf_counter() - t0) * 1000.0
                     with client.websocket_connect("/ws", headers=headers) as ws2:
+                        ws2.send_text(_make_auth_frame())
                         msg = json.loads(ws2.receive_text())
                         assert msg["code"] == "server_busy", msg
                     ws1.close()
                 disc_ms = (time.perf_counter() - t0) * 1000.0
             elif scenario == "abrupt":
                 with client.websocket_connect("/ws", headers=headers) as ws:
+                    ws.send_text(_make_auth_frame())
                     init_ms = (time.perf_counter() - t0) * 1000.0
                     t_disc = time.perf_counter()
                     ws.close()
                 disc_ms = (time.perf_counter() - t_disc) * 1000.0
             elif scenario == "fail_generation":
                 with client.websocket_connect("/ws", headers=headers) as ws:
+                    ws.send_text(_make_auth_frame())
                     init_ms = (time.perf_counter() - t0) * 1000.0
                     err = json.loads(ws.receive_text())
                     assert err["type"] == "error", err
@@ -170,6 +220,7 @@ def main() -> None:
                 disc_ms = (time.perf_counter() - t0) * 1000.0
             elif scenario == "timeout":
                 with client.websocket_connect("/ws", headers=headers) as ws:
+                    ws.send_text(_make_auth_frame())
                     init_ms = (time.perf_counter() - t0) * 1000.0
                     err = json.loads(ws.receive_text())
                     assert err["code"] == "session_timeout", err
@@ -177,6 +228,7 @@ def main() -> None:
                 disc_ms = (time.perf_counter() - t0) * 1000.0
             else:
                 with client.websocket_connect("/ws", headers=headers) as ws:
+                    ws.send_text(_make_auth_frame())
                     init_ms = (time.perf_counter() - t0) * 1000.0
                     end = json.loads(ws.receive_text())
                     assert end["reason"] == "completed", end

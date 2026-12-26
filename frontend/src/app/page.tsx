@@ -1,20 +1,21 @@
 "use client";
-import dynamic from "next/dynamic";
 
-// Dynamically load the client component, strictly disabling Server-Side Rendering
-const VoiceClientDynamic = dynamic(() => import("@/components/VoiceClient"), {
-  ssr: false,
-  loading: () => (
-    <div className="flex items-center justify-center h-screen bg-gray-950 text-white font-mono">
-      Loading voice interface...
-    </div>
-  ),
-});
+import { useEffect } from "react";
+import { useRouter } from "next/navigation";
+import { useAuth } from "@/components/AuthProvider";
 
 export default function Home() {
+  const router = useRouter();
+  const { loading, session } = useAuth();
+
+  useEffect(() => {
+    if (loading) return;
+    router.replace(session ? "/agents" : "/login");
+  }, [loading, session, router]);
+
   return (
-    <main>
-      <VoiceClientDynamic />
+    <main className="min-h-screen bg-gray-950 text-gray-300 flex items-center justify-center font-mono text-sm">
+      Redirecting…
     </main>
   );
 }

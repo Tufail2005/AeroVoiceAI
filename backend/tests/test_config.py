@@ -120,3 +120,26 @@ def test_secret_safe_representation_and_errors() -> None:
         Settings(_env_file=None, port="not-a-port", deepgram_api_key=dg_secret)
     assert dg_secret not in str(exc_info.value)
     assert "not-a-port" not in str(exc_info.value)
+
+
+def test_normalize_asyncpg_url_encodes_special_password_chars() -> None:
+    from sqlalchemy.engine.url import make_url
+
+    from app.db.session import normalize_asyncpg_url
+
+    raw = "postgresql://postgres.ref:p@ss:word@aws-0-region.pooler.supabase.com:5432/postgres"
+    normalized, connect_args = normalize_asyncpg_url(raw)
+    sa_url = make_url(normalized)
+    assert sa_url.drivername == "postgresql+asyncpg"
+    assert sa_url.host == "aws-0-region.pooler.supabase.com"
+    assert sa_url.port == 5432
+    assert sa_url.username == "postgres.ref"
+    assert connect_args["statement_cache_size"] == 0
+    assert connect_args["prepared_statement_cache_size"] == 0
+    assert connect_args["ssl"] == "require"
+
+    # Already percent-encoded passwords must not be double-encoded.
+    encoded = "postgresql://postgres.ref:p%40ss@aws-0-region.pooler.supabase.com:5432/postgres"
+    norm_encoded, _ = normalize_asyncpg_url(encoded)
+    assert "%2540" not in norm_encoded
+    assert "p%40ss@" in norm_encoded
