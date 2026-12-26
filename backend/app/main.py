@@ -8,16 +8,22 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.documents import router as documents_router
 from app.api.platform import router as platform_router
 from app.api.voice import router as voice_router
 from app.auth import JWTVerifier
 from app.config import Settings, get_settings
 from app.db.session import DatabaseManager
+from app.rag.embeddings import GeminiEmbeddingClient
+from app.rag.ingestion import DocumentIngestionCoordinator
+from app.rag.retrieval import HybridRetriever
+from app.rag.storage import SupabaseStorageClient
 from app.session_manager import SessionManager
 
 logger = logging.getLogger(__name__)
@@ -95,10 +101,57 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         db = DatabaseManager(cfg)
         jwt_verifier = JWTVerifier(cfg)
+        storage = SupabaseStorageClient(cfg)
+        gemini_http_client = (
+            httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
+                timeout=httpx.Timeout(
+                    connect=5.0,
+                    read=cfg.gemini_embedding_timeout_seconds,
+                    write=5.0,
+                    pool=5.0,
+                ),
+            )
+            if cfg.is_gemini_configured
+            else None
+        )
+        embedder = (
+            GeminiEmbeddingClient(
+                api_key=cfg.gemini_api_key.get_secret_value(),  # type: ignore[union-attr]
+                model=cfg.gemini_embedding_model,
+                dimensions=cfg.gemini_embedding_dimensions,
+                timeout_seconds=cfg.gemini_embedding_timeout_seconds,
+                http_client=gemini_http_client,
+            )
+            if cfg.is_gemini_configured
+            else None
+        )
+        ingestion_coordinator = DocumentIngestionCoordinator(
+            settings=cfg,
+            db=db,
+            storage=storage,
+            embedder=embedder,
+        )
+        retriever = (
+            HybridRetriever(
+                db_manager=db,
+                embedding_client=embedder,
+                top_k_candidates=cfg.rag_top_k_candidates,
+                final_k=cfg.rag_final_k,
+                rrf_k=cfg.rag_rrf_k,
+                timeout_seconds=cfg.rag_retrieval_timeout_seconds,
+            )
+            if cfg.rag_enabled
+            else None
+        )
         application.state.settings = cfg
         application.state.session_manager = manager
         application.state.db = db
         application.state.jwt_verifier = jwt_verifier
+        application.state.storage = storage
+        application.state.embedder = embedder
+        application.state.ingestion_coordinator = ingestion_coordinator
+        application.state.retriever = retriever
         logger.info(
             "app_startup",
             extra={
@@ -110,12 +163,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "enable_smart_turn": cfg.enable_smart_turn,
                 "db_configured": db.is_configured,
                 "auth_configured": cfg.is_auth_configured,
+                "storage_configured": storage.is_configured,
+                "gemini_configured": cfg.is_gemini_configured,
+                "rag_enabled": cfg.rag_enabled,
             },
         )
         try:
             yield
         finally:
+            await ingestion_coordinator.shutdown()
             await manager.shutdown()
+            if gemini_http_client is not None:
+                await gemini_http_client.aclose()
             await db.dispose()
             logger.info("app_shutdown")
 
@@ -148,6 +207,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     application.include_router(platform_router)
+    application.include_router(documents_router)
     application.include_router(voice_router)
 
     @application.get("/health")

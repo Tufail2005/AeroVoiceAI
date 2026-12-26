@@ -687,3 +687,37 @@ test("parseServerEvent handles Milestone 2 agent metadata and auth error codes",
   assert.match(mapErrorCodeToMessage("agent_inactive"), /inactive/i);
   assert.match(mapErrorCodeToMessage("agent_not_found"), /not be found|access/i);
 });
+
+test("parseServerEvent validates Milestone 3 knowledge_sources events", () => {
+  const evt = parseServerEvent(
+    JSON.stringify({
+      type: "knowledge_sources",
+      session_id: "s-m3",
+      turn_id: 2,
+      generation_id: 4,
+      evidence_status: "sufficient",
+      source_count: 1,
+      sources: [
+        {
+          source_id: "S1",
+          document_id: "doc-1",
+          document_title: "SmileCare Pricing",
+          page_start: 3,
+          page_end: 3,
+          section_title: "Dental Pricing",
+          excerpt: "Root canal costs ₹4,500.",
+          chunk_type: "table_row",
+          verified: false,
+        },
+        { bad: true },
+      ],
+    }),
+  );
+  assert.equal(evt.type, "knowledge_sources");
+  assert.equal(evt.generation_id, 4);
+  assert.equal(evt.evidence_status, "sufficient");
+  assert.equal(evt.sources.length, 1);
+  assert.equal(evt.sources[0].document_title, "SmileCare Pricing");
+  assert.equal(evt.sources[0].page_start, 3);
+  assert.equal(evt.sources[0].verified, false);
+});

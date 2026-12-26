@@ -18,6 +18,7 @@ import {
   normalizeWebSocketUrl,
   parseServerEvent,
   type ConnectionState,
+  type KnowledgeSourcesEvent,
   type TranscriptEntry,
 } from "@/lib/voice/protocol";
 
@@ -33,6 +34,7 @@ export interface VoiceSessionState {
   isProcessing: boolean;
   isSpeaking: boolean;
   transcripts: TranscriptEntry[];
+  knowledgeByGeneration: Record<number, KnowledgeSourcesEvent>;
   errorMessage: string | null;
   sessionId: string | null;
   elapsedSeconds: number;
@@ -71,6 +73,9 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
   const [isProcessing, setIsProcessing] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
+  const [knowledgeByGeneration, setKnowledgeByGeneration] = useState<
+    Record<number, KnowledgeSourcesEvent>
+  >({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -406,6 +411,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
 
     setErrorMessage(null);
     setTranscripts([]);
+    setKnowledgeByGeneration({});
     setElapsedSeconds(0);
     setIsProcessing(false);
     setIsSpeaking(false);
@@ -793,6 +799,16 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           setIsProcessing(false);
           break;
         }
+        case "knowledge_sources": {
+          if (parsed.session_id !== activeSessionIdRef.current) return;
+          if (typeof parsed.generation_id !== "number") return;
+          const genId = parsed.generation_id;
+          setKnowledgeByGeneration((prev) => ({
+            ...prev,
+            [genId]: parsed,
+          }));
+          break;
+        }
         case "turn_completed": {
           if (parsed.session_id !== activeSessionIdRef.current) return;
           setIsProcessing(false);
@@ -868,6 +884,10 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
   useEffect(() => {
     const agentChanged = prevAgentIdRef.current !== agentId;
     prevAgentIdRef.current = agentId;
+    if (agentChanged) {
+      setKnowledgeByGeneration({});
+      setTranscripts([]);
+    }
     const state = connectionStateRef.current;
     if (
       (agentChanged || !accessToken) &&
@@ -899,6 +919,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     isProcessing,
     isSpeaking,
     transcripts,
+    knowledgeByGeneration,
     errorMessage,
     sessionId,
     elapsedSeconds,

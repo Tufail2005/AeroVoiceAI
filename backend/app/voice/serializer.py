@@ -52,6 +52,7 @@ ALLOWED_SERVER_EVENTS = frozenset(
         "turn_started",
         "turn_completed",
         "interruption",
+        "knowledge_sources",
         "error",
         "session_end",
     }

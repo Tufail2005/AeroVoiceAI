@@ -168,3 +168,26 @@ class AgentResponse(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+
+
+class DocumentResponse(BaseModel):
+    """Safe document metadata returned by API routes (no storage_path or embeddings)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    organization_id: uuid.UUID
+    agent_id: uuid.UUID
+    original_filename: str
+    display_title: str
+    content_type: str
+    file_size_bytes: int
+    status: str
+    page_count: int | None
+    chunk_count: int
+    failure_code: str | None
+    sanitized_failure_message: str | None
+    processing_started_at: datetime | None
+    processed_at: datetime | None
+    created_at: datetime
+    updated_at: datetime

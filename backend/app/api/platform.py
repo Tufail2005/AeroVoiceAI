@@ -10,7 +10,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import AuthenticatedUser, get_current_user, get_tenant_db
-from app.db.models import Agent, Organization
+from app.db.models import Agent, Document, Organization
+from app.rag.storage import SupabaseStorageClient
 from app.schemas import (
     AgentCreate,
     AgentResponse,
@@ -291,8 +292,32 @@ async def delete_agent(
             },
         )
 
+    # Collect private storage keys before cascade deletion so objects aren't orphaned.
+    storage_paths_result = await session.execute(
+        select(Document.storage_path).where(
+            Document.agent_id == agent.id,
+            Document.organization_id == agent.organization_id,
+        )
+    )
+    storage_paths = [row for row in storage_paths_result.scalars().all()]
+
     await session.delete(agent)
     await session.flush()
+    await session.commit()
+
+    storage: SupabaseStorageClient | None = getattr(request.app.state, "storage", None)
+    if storage is not None and storage.is_configured and storage_paths:
+        deleted, failed = await storage.delete_objects(storage_paths)
+        if failed:
+            logger.warning(
+                "agent_delete_storage_cleanup_partial",
+                extra={
+                    "agent_id": str(agent.id),
+                    "deleted_count": len(deleted),
+                    "failed_count": len(failed),
+                },
+            )
+
     logger.info(
         "agent_deleted",
         extra={"organization_id": str(agent.organization_id), "agent_id": str(agent.id)},

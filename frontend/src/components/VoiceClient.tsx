@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useVoiceSession } from "@/hooks/useVoiceSession";
-import type { ConnectionState } from "@/lib/voice/protocol";
+import type { ConnectionState, KnowledgeSourcesEvent } from "@/lib/voice/protocol";
 
 export interface VoiceClientProps {
   accessToken?: string | null;
@@ -61,12 +61,79 @@ export default function VoiceClient({
     isProcessing,
     isSpeaking,
     transcripts,
+    knowledgeByGeneration,
     errorMessage,
     elapsedSeconds,
     connect,
     disconnect,
     toggleMute,
   } = useVoiceSession({ accessToken, agentId });
+  const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const sourceKey = (genId: number) => `${agentId ?? "none"}:${genId}`;
+
+  const toggleSources = (genId: number) => {
+    const key = sourceKey(genId);
+    setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const renderKnowledgeRef = (event: KnowledgeSourcesEvent, genId: number) => {
+    if (event.evidence_status === "skipped") return null;
+    const isExpanded = Boolean(expandedKeys[sourceKey(genId)]);
+    const hasSources = event.sources.length > 0;
+    const badgeText =
+      event.evidence_status === "insufficient"
+        ? "Insufficient evidence"
+        : event.evidence_status === "unavailable"
+          ? "Retrieval unavailable"
+          : `Knowledge retrieved · ${event.sources.length} ${
+              event.sources.length === 1 ? "ref" : "refs"
+            }`;
+    const badgeColor =
+      event.evidence_status === "insufficient" ||
+      event.evidence_status === "unavailable"
+        ? "text-amber-300 border-amber-500/30 bg-amber-950/30"
+        : "text-blue-300 border-blue-500/30 bg-blue-950/30";
+
+    return (
+      <div className="mt-1.5 max-w-[85%] flex flex-col gap-1.5">
+        <button
+          type="button"
+          onClick={() => hasSources && toggleSources(genId)}
+          disabled={!hasSources}
+          aria-expanded={hasSources ? isExpanded : undefined}
+          className={`inline-flex items-center gap-1.5 self-start rounded-full border px-2.5 py-0.5 text-[11px] font-mono transition-colors ${badgeColor} ${
+            hasSources ? "hover:opacity-90 cursor-pointer" : "cursor-default"
+          }`}
+        >
+          <span>{badgeText}</span>
+          {hasSources && <span>{isExpanded ? "▾" : "▸"}</span>}
+        </button>
+        {hasSources && isExpanded && (
+          <ul className="rounded-xl border border-gray-800 bg-gray-900/90 p-2.5 flex flex-col gap-2 text-xs">
+            {event.sources.map((src, idx) => (
+              <li
+                key={`${genId}-${src.document_id}-${idx}`}
+                className="border-b border-gray-800/70 last:border-b-0 pb-2 last:pb-0"
+              >
+                <p className="font-medium text-gray-200">
+                  {src.document_title}
+                </p>
+                <p className="text-[11px] text-gray-400 font-mono">
+                  {src.page_start !== null
+                    ? src.page_end && src.page_end > src.page_start
+                      ? `Pages ${src.page_start}–${src.page_end}`
+                      : `Page ${src.page_start}`
+                    : "Page N/A"}
+                  {src.section_title ? ` — ${src.section_title}` : ""}
+                </p>
+                <p className="text-gray-300 mt-1 leading-snug">{src.excerpt}</p>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    );
+  };
 
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -191,6 +258,13 @@ export default function VoiceClient({
               >
                 {entry.text}
               </p>
+              {entry.role === "assistant" &&
+                typeof entry.generationId === "number" &&
+                knowledgeByGeneration[entry.generationId] &&
+                renderKnowledgeRef(
+                  knowledgeByGeneration[entry.generationId],
+                  entry.generationId,
+                )}
             </div>
           ))
         )}

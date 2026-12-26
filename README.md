@@ -2,7 +2,7 @@
 
 Real-time English voice assistant built with a Next.js frontend and a FastAPI + Pipecat streaming backend over WebSockets.
 
-> **Current status:** Milestone 1 and Milestone 2 (Supabase Auth, single-owner organizations, RLS, configurable voice agents, authenticated `/ws`, and Auth/Agents/Playground UI) are **complete locally with live Supabase integration verified**. **Milestone 3** (document ingestion and hybrid RAG) is the next development target. Render deployment validation remains scheduled for **Milestone 7**. Milestone 1.4 (multilingual support) is **deferred**. See [docs/roadmap.md](docs/roadmap.md), [docs/database.md](docs/database.md), and [docs/supabase-setup.md](docs/supabase-setup.md).
+> **Current status:** Milestones 1, 2, and 3 (English voice pipeline, Supabase Auth/RLS/agents, private document knowledge base, `pgvector` + GIN FTS hybrid RAG, `gemini-embedding-2` 768-d, Knowledge UI, source references, and evidence-aware grounding) are **complete locally** with live Supabase/Gemini/Groq/Deepgram, isolated Playwright, and real-workload Docker `512 MiB` / `0.1 vCPU` verification (`cgroup_peak=279.98 MiB`). See [docs/rag.md](docs/rag.md) and [docs/benchmarks/milestone-3.md](docs/benchmarks/milestone-3.md). **Milestone 4** is the next development target. Render deployment & region latency validation remain scheduled for **Milestone 7**. Milestone 1.4 (multilingual support) is **deferred**.
 
 ## Implemented Features
 
