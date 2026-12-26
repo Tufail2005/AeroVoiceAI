@@ -6,7 +6,7 @@ const VoiceClientDynamic = dynamic(() => import("@/components/VoiceClient"), {
   ssr: false,
   loading: () => (
     <div className="flex items-center justify-center h-screen bg-gray-950 text-white font-mono">
-      Booting WebRTC...
+      Loading voice interface...
     </div>
   ),
 });

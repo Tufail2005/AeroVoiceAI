@@ -15,11 +15,11 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "AeroVoiceAI | Real-Time Voice Agent",
   description:
-    "A sub-second latency conversational AI platform built with Next.js, Node.js, and WebRTC. Experience seamless, interruption-ready voice interaction.",
+    "A low-latency conversational voice AI platform built with Next.js, FastAPI, and WebSockets.",
   openGraph: {
     title: "AeroVoiceAI | Real-Time Voice Agent",
     description:
-      "A sub-second latency conversational AI platform built with Next.js, Node.js, and WebRTC.",
+      "A low-latency conversational voice AI platform built with Next.js, FastAPI, and WebSockets.",
     type: "website",
   },
 };

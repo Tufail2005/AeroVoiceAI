@@ -17,7 +17,8 @@ node_modules/
 # ----------------------------------------------------------------------------
 .env
 .env.*
-!.env.example # It's good practice to commit an example env file!
+# It's good practice to commit an example env file!
+!.env.example
 
 # ----------------------------------------------------------------------------
 # Frontend (Next.js)
@@ -52,3 +53,22 @@ yarn-error.log*
 
 # Ignore local NVIDIA CUDA/cuDNN binaries
 *.dll
+
+# ----------------------------------------------------------------------------
+# Python (cloud-backend)
+# ----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Generated test audio artifacts
+cloud-backend/.artifacts/audio/
+!cloud-backend/tests/fixtures/audio/*.wav
+
+# Temporary frontend voice test build output
+.voice-test-dist/

@@ -1,0 +1,156 @@
+"""Typed application configuration using pydantic-settings."""
+
+from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def normalize_origin(raw: str) -> str:
+    """Validate and normalize a single HTTP/HTTPS origin string.
+
+    Rejects wildcards, embedded credentials, non-root paths, query strings,
+    fragments, and invalid schemes, hostnames, or ports.
+    """
+    value = raw.strip()
+    if not value or value.lower() == "null" or "*" in value:
+        raise ValueError("Origin must be a concrete HTTP/HTTPS origin without wildcards.")
+
+    parsed = urlsplit(value)
+    scheme = parsed.scheme.lower()
+    if scheme not in _DEFAULT_PORTS:
+        raise ValueError("Origin scheme must be http or https.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Origin must not contain embedded credentials.")
+    if parsed.path not in ("", "/"):
+        raise ValueError("Origin must not contain a path other than an optional root slash.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("Origin must not contain a query string or fragment.")
+
+    host = parsed.hostname
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError("Origin must contain a valid hostname.")
+
+    # Accessing parsed.port validates digits and range (raises ValueError if bad).
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Origin port must be between 1 and 65535.")
+
+    host_fmt = f"[{host}]" if ":" in host else host
+    if port is not None and port != _DEFAULT_PORTS[scheme]:
+        return f"{scheme}://{host_fmt}:{port}"
+    return f"{scheme}://{host_fmt}"
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables and optional .env file.
+
+    Provider credentials are optional at startup so health checks and offline tests
+    run without live API keys. Call ``validate_provider_credentials()`` before
+    opening a voice session.
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    # Application
+    app_env: Literal["development", "staging", "production", "test"] = "development"
+    port: int = Field(default=8000, ge=1, le=65535)
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    enable_diagnostic_logs: bool = False
+    frontend_url: str = "http://localhost:3000"
+
+    # Deepgram
+    deepgram_api_key: SecretStr | None = None
+    deepgram_stt_model: str = "nova-3"
+    deepgram_language: str = "en"
+    deepgram_tts_en_model: str = "aura-asteria-en"
+
+    # Groq
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "openai/gpt-oss-20b"
+
+    # Voice configuration
+    enable_interruption: bool = False
+    enable_smart_turn: bool = False
+    enable_vad: bool = False
+    vad_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
+    vad_start_secs: float = Field(default=0.20, ge=0.02, le=2.0)
+    vad_stop_secs: float = Field(default=0.60, ge=0.1, le=5.0)
+    vad_min_volume: float = Field(default=0.60, ge=0.0, le=1.0)
+
+    # Resource limits
+    max_concurrent_sessions: int = Field(default=1, ge=1, le=100)
+    max_session_duration_seconds: int = Field(default=180, ge=1, le=3600)
+    max_ws_message_bytes: int = Field(default=64 * 1024, ge=64, le=1024 * 1024)
+
+    @field_validator("deepgram_api_key", "groq_api_key", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("app_env", mode="before")
+    @classmethod
+    def _normalize_app_env(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("frontend_url")
+    @classmethod
+    def _validate_frontend_url(cls, value: str) -> str:
+        raw_origins = [origin.strip() for origin in value.split(",") if origin.strip()]
+        if not raw_origins:
+            raise ValueError("FRONTEND_URL must contain at least one valid origin.")
+        normalized = [normalize_origin(origin) for origin in raw_origins]
+        # Preserve order while deduplicating.
+        return ",".join(dict.fromkeys(normalized))
+
+    @property
+    def cors_origins(self) -> list[str]:
+        return [origin.strip() for origin in self.frontend_url.split(",") if origin.strip()]
+
+    def is_origin_allowed(self, origin: str | None) -> bool:
+        """Return True only when ``origin`` normalizes to a configured allowed origin."""
+        if not origin:
+            return False
+        try:
+            normalized = normalize_origin(origin)
+        except ValueError:
+            return False
+        return normalized in self.cors_origins
+
+    def validate_provider_credentials(self) -> None:
+        """Raise ValueError naming any missing required provider credentials."""
+        missing: list[str] = []
+        if not self.deepgram_api_key or not self.deepgram_api_key.get_secret_value().strip():
+            missing.append("DEEPGRAM_API_KEY")
+        if not self.groq_api_key or not self.groq_api_key.get_secret_value().strip():
+            missing.append("GROQ_API_KEY")
+        if missing:
+            raise ValueError(
+                f"Missing required provider credentials: {', '.join(missing)}"
+            )
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()

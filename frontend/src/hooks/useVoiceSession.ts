@@ -1,0 +1,837 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  PCMPlaybackManager,
+  decodeFramedPCM,
+  type PlaybackAudioContext,
+} from "@/lib/voice/playback";
+import {
+  AUDIO_FRAMING,
+  GRACEFUL_DISCONNECT_TIMEOUT_MS,
+  MAX_WS_BUFFERED_BYTES,
+  WS_CONNECT_TIMEOUT_MS,
+  applyTranscriptEvent,
+  devLog,
+  mapErrorCodeToMessage,
+  markTranscriptInterrupted,
+  normalizeWebSocketUrl,
+  parseServerEvent,
+  type ConnectionState,
+  type TranscriptEntry,
+} from "@/lib/voice/protocol";
+
+export interface VoiceSessionState {
+  connectionState: ConnectionState;
+  isMuted: boolean;
+  isListening: boolean;
+  isProcessing: boolean;
+  isSpeaking: boolean;
+  transcripts: TranscriptEntry[];
+  errorMessage: string | null;
+  sessionId: string | null;
+  elapsedSeconds: number;
+  connect: () => Promise<void>;
+  disconnect: () => void;
+  toggleMute: () => void;
+}
+
+const DEFAULT_BACKEND_URL = "http://localhost:8000";
+
+function getAudioContextConstructor(): typeof AudioContext | null {
+  if (typeof window === "undefined") return null;
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext ||
+    null
+  );
+}
+
+/**
+ * Manages a single real-time bidirectional voice session over WebSocket using
+ * AudioWorklet capture (16 kHz PCM16 LE) and managed Web Audio playback (24 kHz PCM16 LE).
+ */
+export function useVoiceSession(): VoiceSessionState {
+  const [connectionState, setConnectionState] =
+    useState<ConnectionState>("idle");
+  const [isMuted, setIsMuted] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+
+  // Refs hold live session state so audio/WebSocket callbacks never read stale closures.
+  const connectionStateRef = useRef<ConnectionState>("idle");
+  const isMutedRef = useRef(false);
+  const isReadyToStreamRef = useRef(false);
+  const sessionTokenRef = useRef(0);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const cleanupRunningRef = useRef(false);
+
+  const socketRef = useRef<WebSocket | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
+  const sinkGainRef = useRef<GainNode | null>(null);
+  const playbackRef = useRef<PCMPlaybackManager | null>(null);
+
+  const connectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const disconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const durationIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
+
+  // Client-side instrumentation (performance.now() only).
+  const timingsRef = useRef<{
+    connectClickedAt: number | null;
+    disconnectRequestedAt: number | null;
+    firstMicFrameSent: boolean;
+    firstAudioReceivedAt: number | null;
+    droppedFrames: number;
+    congestionEvents: number;
+  }>({
+    connectClickedAt: null,
+    disconnectRequestedAt: null,
+    firstMicFrameSent: false,
+    firstAudioReceivedAt: null,
+    droppedFrames: 0,
+    congestionEvents: 0,
+  });
+
+  const setStateSafe = useCallback((next: ConnectionState) => {
+    connectionStateRef.current = next;
+    setConnectionState(next);
+  }, []);
+
+  const clearTimers = useCallback(() => {
+    if (connectTimeoutRef.current !== null) {
+      clearTimeout(connectTimeoutRef.current);
+      connectTimeoutRef.current = null;
+    }
+    if (disconnectTimeoutRef.current !== null) {
+      clearTimeout(disconnectTimeoutRef.current);
+      disconnectTimeoutRef.current = null;
+    }
+    if (durationIntervalRef.current !== null) {
+      clearInterval(durationIntervalRef.current);
+      durationIntervalRef.current = null;
+    }
+  }, []);
+
+  const releaseResources = useCallback(
+    (options?: {
+      nextState?: ConnectionState;
+      error?: string | null;
+      preserveError?: boolean;
+    }) => {
+      if (cleanupRunningRef.current) return;
+      cleanupRunningRef.current = true;
+
+      try {
+        clearTimers();
+        isReadyToStreamRef.current = false;
+
+        // Invalidate any in-flight callbacks from this session.
+        sessionTokenRef.current += 1;
+        activeSessionIdRef.current = null;
+
+        playbackRef.current?.setSession(null);
+        playbackRef.current?.attachContext(null);
+
+        const worklet = workletNodeRef.current;
+        workletNodeRef.current = null;
+        if (worklet) {
+          worklet.port.onmessage = null;
+          try {
+            worklet.disconnect();
+          } catch {
+            // Ignore already-disconnected node.
+          }
+        }
+
+        const source = sourceNodeRef.current;
+        sourceNodeRef.current = null;
+        if (source) {
+          try {
+            source.disconnect();
+          } catch {
+            // Ignore already-disconnected node.
+          }
+        }
+
+        const sink = sinkGainRef.current;
+        sinkGainRef.current = null;
+        if (sink) {
+          try {
+            sink.disconnect();
+          } catch {
+            // Ignore already-disconnected node.
+          }
+        }
+
+        const stream = streamRef.current;
+        streamRef.current = null;
+        if (stream) {
+          for (const track of stream.getTracks()) {
+            try {
+              track.stop();
+            } catch {
+              // Ignore already-stopped track.
+            }
+          }
+        }
+
+        const socket = socketRef.current;
+        socketRef.current = null;
+        if (socket) {
+          socket.onopen = null;
+          socket.onmessage = null;
+          socket.onerror = null;
+          socket.onclose = null;
+          if (
+            socket.readyState === WebSocket.CONNECTING ||
+            socket.readyState === WebSocket.OPEN
+          ) {
+            try {
+              socket.close(1000, "client_cleanup");
+            } catch {
+              // Ignore double-close errors.
+            }
+          }
+        }
+
+        const audioCtx = audioCtxRef.current;
+        audioCtxRef.current = null;
+        if (audioCtx && audioCtx.state !== "closed") {
+          audioCtx.close().catch(() => {});
+        }
+
+        setIsProcessing(false);
+        setIsSpeaking(false);
+        setSessionId(null);
+
+        if (options?.error !== undefined) {
+          setErrorMessage(options.error);
+        } else if (!options?.preserveError) {
+          setErrorMessage(null);
+        }
+
+        if (options?.nextState) {
+          setStateSafe(options.nextState);
+        }
+
+        const disconnectRequestedAt = timingsRef.current.disconnectRequestedAt;
+        if (disconnectRequestedAt !== null) {
+          devLog("disconnect_completed", {
+            gracefulDisconnectMs: Number(
+              (performance.now() - disconnectRequestedAt).toFixed(2),
+            ),
+            droppedFrames: timingsRef.current.droppedFrames,
+            congestionEvents: timingsRef.current.congestionEvents,
+          });
+          timingsRef.current.disconnectRequestedAt = null;
+        }
+      } finally {
+        cleanupRunningRef.current = false;
+      }
+    },
+    [clearTimers, setStateSafe],
+  );
+
+  const disconnect = useCallback(() => {
+    const current = connectionStateRef.current;
+    if (current === "idle" || current === "closing") return;
+
+    timingsRef.current.disconnectRequestedAt = performance.now();
+    devLog("disconnect_requested", { state: current });
+
+    // Immediately stop outbound microphone PCM.
+    isReadyToStreamRef.current = false;
+    workletNodeRef.current?.port.postMessage({ type: "set_muted", muted: true });
+    playbackRef.current?.clearPlayback();
+
+    const socket = socketRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      setStateSafe("closing");
+      try {
+        socket.send(JSON.stringify({ type: "end_session" }));
+      } catch {
+        releaseResources({ nextState: "idle" });
+        return;
+      }
+
+      if (disconnectTimeoutRef.current !== null) {
+        clearTimeout(disconnectTimeoutRef.current);
+      }
+      disconnectTimeoutRef.current = setTimeout(() => {
+        releaseResources({ nextState: "idle" });
+      }, GRACEFUL_DISCONNECT_TIMEOUT_MS);
+      return;
+    }
+
+    releaseResources({ nextState: "idle" });
+  }, [releaseResources, setStateSafe]);
+
+  const toggleMute = useCallback(() => {
+    const nextMuted = !isMutedRef.current;
+    isMutedRef.current = nextMuted;
+    setIsMuted(nextMuted);
+
+    // Notify worklet immediately so partial buffers are flushed and never replayed.
+    workletNodeRef.current?.port.postMessage({
+      type: "set_muted",
+      muted: nextMuted,
+    });
+    devLog("mute_toggled", { muted: nextMuted });
+  }, []);
+
+  const connect = useCallback(async () => {
+    const current = connectionStateRef.current;
+    if (
+      current === "requesting_microphone" ||
+      current === "connecting" ||
+      current === "ready" ||
+      current === "closing"
+    ) {
+      return;
+    }
+
+    // Validate backend URL before requesting microphone permissions.
+    let wsUrl: string;
+    try {
+      const rawBackendUrl =
+        process.env.NEXT_PUBLIC_BACKEND_URL || DEFAULT_BACKEND_URL;
+      wsUrl = normalizeWebSocketUrl(rawBackendUrl, window.location.protocol);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : "Invalid backend URL configuration.",
+      );
+      setStateSafe("error");
+      return;
+    }
+
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      setErrorMessage(
+        "Microphone access is not supported in this browser or context.",
+      );
+      setStateSafe("error");
+      return;
+    }
+
+    const AudioContextClass = getAudioContextConstructor();
+    if (!AudioContextClass) {
+      setErrorMessage("Web Audio API is not supported in this browser.");
+      setStateSafe("error");
+      return;
+    }
+
+    const token = sessionTokenRef.current + 1;
+    sessionTokenRef.current = token;
+    const isStale = () => sessionTokenRef.current !== token;
+
+    timingsRef.current = {
+      connectClickedAt: performance.now(),
+      disconnectRequestedAt: null,
+      firstMicFrameSent: false,
+      firstAudioReceivedAt: null,
+      droppedFrames: 0,
+      congestionEvents: 0,
+    };
+
+    setErrorMessage(null);
+    setTranscripts([]);
+    setElapsedSeconds(0);
+    setIsProcessing(false);
+    setIsSpeaking(false);
+    setSessionId(null);
+    setStateSafe("requesting_microphone");
+    devLog("connect_clicked", { wsUrl });
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          channelCount: 1,
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+    } catch (err) {
+      if (isStale()) return;
+      const errName = err instanceof DOMException ? err.name : "";
+      const message =
+        errName === "NotAllowedError" || errName === "PermissionDeniedError"
+          ? "Microphone permission was denied. Please allow microphone access and try again."
+          : errName === "NotFoundError"
+            ? "No microphone device was found. Please connect a microphone and try again."
+            : "Could not access your microphone. Please check browser permissions.";
+      setErrorMessage(message);
+      setStateSafe("error");
+      return;
+    }
+
+    if (isStale()) {
+      stream.getTracks().forEach((track) => track.stop());
+      return;
+    }
+    streamRef.current = stream;
+
+    const audioTrack = stream.getAudioTracks()[0];
+    const trackSettings = audioTrack?.getSettings?.() ?? {};
+
+    let audioCtx: AudioContext;
+    try {
+      audioCtx = new AudioContextClass({ latencyHint: "interactive" });
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
+      if (!audioCtx.audioWorklet) {
+        throw new Error("AudioWorklet is not supported in this browser.");
+      }
+      await audioCtx.audioWorklet.addModule("/audio/capture-worklet.js");
+    } catch (err) {
+      if (isStale()) return;
+      devLog("audio_init_failed", {
+        error: err instanceof Error ? err.message : "unknown",
+      });
+      releaseResources({
+        nextState: "error",
+        error:
+          "AudioWorklet microphone capture could not be initialized. Please use a modern browser (Chrome, Edge, Firefox, or Safari).",
+      });
+      return;
+    }
+
+    if (isStale()) {
+      audioCtx.close().catch(() => {});
+      return;
+    }
+    audioCtxRef.current = audioCtx;
+
+    // Ensure playback manager exists and is bound to this AudioContext.
+    if (!playbackRef.current) {
+      playbackRef.current = new PCMPlaybackManager({
+        onPlaybackStateChange: (playing) => {
+          setIsSpeaking(playing);
+        },
+        onGenerationPlaybackCompleted: (generationId) => {
+          const ws = socketRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            try {
+              ws.send(
+                JSON.stringify({
+                  type: "playback_completed",
+                  generation_id: generationId,
+                }),
+              );
+            } catch {
+              // Ignore send failures during disconnect.
+            }
+          }
+          devLog("playback_completed_ack_sent", { generationId });
+        },
+        onFirstAudioScheduled: (estimatedStartOffsetMs) => {
+          const receivedAt = timingsRef.current.firstAudioReceivedAt;
+          devLog("first_audio_scheduled", {
+            estimatedStartOffsetMs: Number(estimatedStartOffsetMs.toFixed(2)),
+            receiveToScheduleMs:
+              receivedAt !== null
+                ? Number((performance.now() - receivedAt).toFixed(2))
+                : null,
+          });
+        },
+      });
+    }
+    playbackRef.current.attachContext(
+      audioCtx as unknown as PlaybackAudioContext,
+    );
+
+    const source = audioCtx.createMediaStreamSource(stream);
+    const workletNode = new AudioWorkletNode(
+      audioCtx,
+      "aerovoice-capture-processor",
+      {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      },
+    );
+    const sinkGain = audioCtx.createGain();
+    sinkGain.gain.value = 0;
+
+    sourceNodeRef.current = source;
+    workletNodeRef.current = workletNode;
+    sinkGainRef.current = sinkGain;
+
+    workletNode.port.postMessage({
+      type: "set_muted",
+      muted: isMutedRef.current,
+    });
+
+    source.connect(workletNode);
+    workletNode.connect(sinkGain);
+    sinkGain.connect(audioCtx.destination);
+
+    devLog("microphone_initialized", {
+      audioContextSampleRate: audioCtx.sampleRate,
+      trackSampleRate: trackSettings.sampleRate ?? null,
+      echoCancellation: trackSettings.echoCancellation ?? null,
+      noiseSuppression: trackSettings.noiseSuppression ?? null,
+      autoGainControl: trackSettings.autoGainControl ?? null,
+      channelCount: trackSettings.channelCount ?? null,
+    });
+
+    setStateSafe("connecting");
+
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(wsUrl);
+    } catch {
+      releaseResources({
+        nextState: "error",
+        error: "Unable to open WebSocket connection to the voice server.",
+      });
+      return;
+    }
+
+    socket.binaryType = "arraybuffer";
+    socketRef.current = socket;
+
+    connectTimeoutRef.current = setTimeout(() => {
+      if (isStale()) return;
+      if (connectionStateRef.current === "connecting") {
+        releaseResources({
+          nextState: "error",
+          error:
+            "Connection timed out while waiting for the voice server. Please try again.",
+        });
+      }
+    }, WS_CONNECT_TIMEOUT_MS);
+
+    workletNode.port.onmessage = (event: MessageEvent) => {
+      if (isStale()) return;
+      const data = event.data;
+      if (!(data instanceof ArrayBuffer)) {
+        return;
+      }
+      if (!isReadyToStreamRef.current || isMutedRef.current) return;
+
+      const ws = socketRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+      // Bounded outbound backpressure: drop frames rather than accumulating stale audio.
+      if (ws.bufferedAmount + data.byteLength > MAX_WS_BUFFERED_BYTES) {
+        timingsRef.current.droppedFrames++;
+        if (
+          timingsRef.current.droppedFrames === 1 ||
+          timingsRef.current.droppedFrames % 25 === 0
+        ) {
+          timingsRef.current.congestionEvents++;
+          devLog("ws_congestion_drop", {
+            bufferedAmount: ws.bufferedAmount,
+            droppedFrames: timingsRef.current.droppedFrames,
+          });
+        }
+        return;
+      }
+
+      ws.send(data);
+      if (!timingsRef.current.firstMicFrameSent) {
+        timingsRef.current.firstMicFrameSent = true;
+        devLog("first_mic_frame_sent", {
+          frameBytes: data.byteLength,
+        });
+      }
+    };
+
+    let receivedTerminalError = false;
+
+    socket.onopen = () => {
+      if (isStale()) return;
+      devLog("ws_opened", {
+        elapsedSinceClickMs:
+          timingsRef.current.connectClickedAt !== null
+            ? Number(
+                (performance.now() - timingsRef.current.connectClickedAt).toFixed(
+                  2,
+                ),
+              )
+            : null,
+      });
+    };
+
+    socket.onmessage = (event: MessageEvent) => {
+      if (isStale()) return;
+
+      if (event.data instanceof ArrayBuffer) {
+        const currentSessionId = activeSessionIdRef.current;
+        if (!currentSessionId) return;
+
+        const framed = decodeFramedPCM(event.data);
+        if (!framed) {
+          devLog("invalid_framed_audio", { bytes: event.data.byteLength });
+          return;
+        }
+
+        const accepted =
+          playbackRef.current?.enqueue(
+            framed.pcm,
+            currentSessionId,
+            framed.generationId,
+          ) ?? false;
+        if (!accepted) {
+          devLog("stale_audio_frame_rejected", {
+            generationId: framed.generationId,
+            bytes: framed.pcm.byteLength,
+          });
+          return;
+        }
+
+        if (timingsRef.current.firstAudioReceivedAt === null) {
+          timingsRef.current.firstAudioReceivedAt = performance.now();
+          devLog("first_audio_received", {
+            generationId: framed.generationId,
+            bytes: framed.pcm.byteLength,
+          });
+        }
+        setIsProcessing(false);
+        return;
+      }
+
+      if (typeof event.data !== "string") return;
+      const parsed = parseServerEvent(event.data);
+      if (!parsed) {
+        devLog("invalid_server_event");
+        return;
+      }
+
+      switch (parsed.type) {
+        case "session_ready": {
+          if (
+            parsed.audio_framing !== undefined &&
+            parsed.audio_framing !== AUDIO_FRAMING
+          ) {
+            receivedTerminalError = true;
+            releaseResources({
+              nextState: "error",
+              error: mapErrorCodeToMessage("protocol_mismatch"),
+            });
+            break;
+          }
+          if (connectTimeoutRef.current !== null) {
+            clearTimeout(connectTimeoutRef.current);
+            connectTimeoutRef.current = null;
+          }
+          activeSessionIdRef.current = parsed.session_id;
+          playbackRef.current?.setSession(parsed.session_id);
+          isReadyToStreamRef.current = true;
+          setSessionId(parsed.session_id);
+          setStateSafe("ready");
+
+          const startedAt = Date.now();
+          durationIntervalRef.current = setInterval(() => {
+            setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+          }, 1000);
+
+          devLog("session_ready", {
+            sessionId: parsed.session_id,
+            protocolVersion: parsed.protocol_version ?? null,
+            audioFraming: parsed.audio_framing ?? null,
+            interruptionEnabled: parsed.interruption_enabled ?? false,
+            setupMs:
+              timingsRef.current.connectClickedAt !== null
+                ? Number(
+                    (
+                      performance.now() - timingsRef.current.connectClickedAt
+                    ).toFixed(2),
+                  )
+                : null,
+            audioInRate: parsed.audio_in_sample_rate,
+            audioOutRate: parsed.audio_out_sample_rate,
+          });
+          break;
+        }
+        case "interruption": {
+          if (parsed.session_id !== activeSessionIdRef.current) return;
+          const receivedAt = performance.now();
+          const genId = parsed.generation_id;
+          devLog("interruption_event_received", {
+            sessionId: parsed.session_id,
+            turnId: parsed.turn_id ?? null,
+            cancelledGenerationId: genId ?? null,
+            reason: parsed.reason ?? "user_speech",
+          });
+          const clearStartedAt = performance.now();
+          devLog("playback_clear_started", {
+            cancelledGenerationId: genId ?? null,
+          });
+          if (typeof genId === "number" && genId > 0) {
+            const result = playbackRef.current?.handleInterruption(genId);
+            const clearMs = Number(
+              (performance.now() - clearStartedAt).toFixed(2),
+            );
+            const receiptToClearMs = Number(
+              (performance.now() - receivedAt).toFixed(2),
+            );
+            devLog("playback_clear_completed", {
+              sessionId: parsed.session_id,
+              turnId: parsed.turn_id ?? null,
+              cancelledGenerationId: genId,
+              reason: parsed.reason ?? "user_speech",
+              scheduledDurationBeforeClearMs: Number(
+                (
+                  (result?.scheduledDurationSecondsBeforeClear ?? 0) * 1000
+                ).toFixed(2),
+              ),
+              stoppedNodeCount: result?.clearedNodes ?? 0,
+              staleFramesRejected:
+                playbackRef.current?.staleFramesRejected ?? 0,
+              clearDurationMs: clearMs,
+              receiptToClearMs,
+            });
+          } else {
+            playbackRef.current?.clearPlayback();
+            devLog("playback_clear_completed", {
+              sessionId: parsed.session_id,
+              cancelledGenerationId: null,
+              clearDurationMs: Number(
+                (performance.now() - clearStartedAt).toFixed(2),
+              ),
+            });
+          }
+          setTranscripts((prev) =>
+            markTranscriptInterrupted(prev, parsed.session_id, genId),
+          );
+          if (parsed.reason === "stop_command") {
+            setIsProcessing(false);
+          }
+          break;
+        }
+        case "transcript": {
+          if (parsed.session_id !== activeSessionIdRef.current) return;
+          if (parsed.role === "user" && parsed.is_final) {
+            setIsProcessing(true);
+          } else if (parsed.role === "assistant") {
+            setIsProcessing(false);
+          }
+          setTranscripts((prev) => applyTranscriptEvent(prev, parsed));
+          break;
+        }
+        case "turn_started": {
+          if (parsed.session_id !== activeSessionIdRef.current) return;
+          setIsProcessing(false);
+          break;
+        }
+        case "turn_completed": {
+          if (parsed.session_id !== activeSessionIdRef.current) return;
+          setIsProcessing(false);
+          if (typeof parsed.generation_id === "number") {
+            playbackRef.current?.markGenerationEndReceived(
+              parsed.generation_id,
+            );
+          }
+          // Do NOT force isSpeaking=false here; playback finishes when the last
+          // scheduled AudioBufferSourceNode fires `onended`.
+          devLog("turn_completed", {
+            sessionId: parsed.session_id,
+            turnId: parsed.turn_id ?? null,
+            generationId: parsed.generation_id ?? null,
+            queuedPlaybackSeconds: Number(
+              (playbackRef.current?.queuedDurationSeconds ?? 0).toFixed(3),
+            ),
+          });
+          break;
+        }
+        case "error": {
+          receivedTerminalError = true;
+          const message = mapErrorCodeToMessage(parsed.code, parsed.message);
+          devLog("server_error", { code: parsed.code });
+          releaseResources({ nextState: "error", error: message });
+          break;
+        }
+        case "session_end": {
+          devLog("session_end", { reason: parsed.reason });
+          if (parsed.reason === "timeout") {
+            receivedTerminalError = true;
+            releaseResources({
+              nextState: "error",
+              error: mapErrorCodeToMessage("session_timeout"),
+            });
+          } else if (!receivedTerminalError) {
+            releaseResources({ nextState: "idle" });
+          }
+          break;
+        }
+      }
+    };
+
+    socket.onerror = () => {
+      if (isStale()) return;
+      if (connectionStateRef.current === "closing") return;
+      receivedTerminalError = true;
+      releaseResources({
+        nextState: "error",
+        error: "WebSocket connection failed. Please check that the voice server is running.",
+      });
+    };
+
+    socket.onclose = (event: CloseEvent) => {
+      if (isStale()) return;
+      if (receivedTerminalError) return;
+      if (connectionStateRef.current === "closing" || event.code === 1000) {
+        releaseResources({ nextState: "idle" });
+      } else {
+        const message =
+          event.code === 1013
+            ? mapErrorCodeToMessage("server_busy")
+            : event.code === 1008
+              ? mapErrorCodeToMessage("origin_rejected")
+              : "Connection closed unexpectedly. Please reconnect.";
+        releaseResources({ nextState: "error", error: message });
+      }
+    };
+  }, [releaseResources, setStateSafe]);
+
+  // Clean up on unmount and page navigation.
+  useEffect(() => {
+    const handlePageHide = () => {
+      releaseResources({ nextState: "idle" });
+    };
+    window.addEventListener("pagehide", handlePageHide);
+    return () => {
+      window.removeEventListener("pagehide", handlePageHide);
+      releaseResources();
+    };
+  }, [releaseResources]);
+
+  const isListening = connectionState === "ready" && !isMuted;
+
+  return {
+    connectionState,
+    isMuted,
+    isListening,
+    isProcessing,
+    isSpeaking,
+    transcripts,
+    errorMessage,
+    sessionId,
+    elapsedSeconds,
+    connect,
+    disconnect,
+    toggleMute,
+  };
+}

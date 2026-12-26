@@ -1,209 +1,222 @@
 "use client";
 
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useRef } from "react";
+import { useVoiceSession } from "@/hooks/useVoiceSession";
+import type { ConnectionState } from "@/lib/voice/protocol";
 
-function ConnectionStatus({ isConnected }: { isConnected: boolean }) {
-  if (isConnected) {
-    return (
-      <p className="animate-pulse text-green-400 mb-8 font-mono text-lg">
-        ● Connected & Listening...
-      </p>
-    );
+function formatDuration(seconds: number): string {
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function getStatusBadge(state: ConnectionState): {
+  label: string;
+  colorClass: string;
+} {
+  switch (state) {
+    case "requesting_microphone":
+      return {
+        label: "Requesting microphone…",
+        colorClass: "text-yellow-400",
+      };
+    case "connecting":
+      return { label: "Connecting to voice server…", colorClass: "text-yellow-400" };
+    case "ready":
+      return { label: "Connected", colorClass: "text-emerald-400" };
+    case "closing":
+      return { label: "Ending conversation…", colorClass: "text-gray-400" };
+    case "error":
+      return { label: "Connection error", colorClass: "text-red-400" };
+    case "idle":
+    default:
+      return { label: "Ready to connect", colorClass: "text-gray-400" };
   }
-  return (
-    <p className="animate-pulse text-yellow-400 mb-8 font-mono text-lg">
-      ● Negotiating connection...
-    </p>
-  );
 }
 
 export default function VoiceClient() {
-  const [isConnecting, setIsConnecting] = useState(false);
-  const [isConnected, setIsConnected] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
+  const {
+    connectionState,
+    isMuted,
+    isListening,
+    isProcessing,
+    isSpeaking,
+    transcripts,
+    errorMessage,
+    elapsedSeconds,
+    connect,
+    disconnect,
+    toggleMute,
+  } = useVoiceSession();
 
-  const socketRef = useRef<WebSocket | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
-  const gainNodeRef = useRef<GainNode | null>(null);
-  const nextPlayTimeRef = useRef<number>(0);
-
-  const connect = async () => {
-    setIsConnecting(true);
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          sampleRate: 48000,
-        },
-      });
-      streamRef.current = stream;
-
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      const audioCtx = new AudioContextClass({ sampleRate: 48000 });
-      audioContextRef.current = audioCtx;
-      nextPlayTimeRef.current = audioCtx.currentTime;
-
-      const backendUrl = process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:3001";
-      const wsUrl = backendUrl.replace(/^http/, "ws");
-      const socket = new WebSocket(wsUrl);
-      socketRef.current = socket;
-
-      socket.onopen = () => {
-        setIsConnected(true);
-        console.log("✅ WebSocket Connected!");
-
-        const source = audioCtx.createMediaStreamSource(stream);
-        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-        processorRef.current = processor;
-
-        const gainNode = audioCtx.createGain();
-        gainNode.gain.value = 0;
-        gainNodeRef.current = gainNode;
-
-        processor.onaudioprocess = (e) => {
-          if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN) return;
-          if (isMuted) return;
-
-          const inputData = e.inputBuffer.getChannelData(0);
-          const int16Data = new Int16Array(inputData.length);
-          for (let i = 0; i < inputData.length; i++) {
-            const s = Math.max(-1, Math.min(1, inputData[i]));
-            int16Data[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-          }
-
-          socketRef.current.send(int16Data.buffer);
-        };
-
-        source.connect(processor);
-        processor.connect(gainNode);
-        gainNode.connect(audioCtx.destination);
-      };
-
-      socket.onmessage = async (event) => {
-        if (event.data instanceof Blob) {
-          const arrayBuffer = await event.data.arrayBuffer();
-          playRawPCMChunk(arrayBuffer);
-        }
-      };
-
-      socket.onclose = () => {
-        disconnect();
-      };
-
-    } catch (err) {
-      console.error("Connection failed:", err);
-      setIsConnecting(false);
-    }
-  };
-
-  // 🛡️ FIXED: Parse raw PCM linear16 bytes directly into an AudioBuffer
-  const playRawPCMChunk = (arrayBuffer: ArrayBuffer) => {
-    const audioCtx = audioContextRef.current;
-    if (!audioCtx || audioCtx.state === "closed") return;
-
-    try {
-      const int16Data = new Int16Array(arrayBuffer);
-      const float32Data = new Float32Array(int16Data.length);
-      for (let i = 0; i < int16Data.length; i++) {
-        float32Data[i] = int16Data[i] / 32768.0; // Normalize to -1.0 -> 1.0
-      }
-
-      // Deepgram TTS default output sample rate is 24000Hz. 
-      // Web Audio API automatically resamples this to match your 48000Hz context.
-      const sampleRate = 24000;
-      const audioBuffer = audioCtx.createBuffer(1, float32Data.length, sampleRate);
-      audioBuffer.copyToChannel(float32Data, 0);
-
-      const source = audioCtx.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(audioCtx.destination);
-
-      const currentTime = audioCtx.currentTime;
-      if (nextPlayTimeRef.current < currentTime) {
-        nextPlayTimeRef.current = currentTime;
-      }
-
-      source.start(nextPlayTimeRef.current);
-      nextPlayTimeRef.current += audioBuffer.duration;
-    } catch (error) {
-      console.error("Error playing raw PCM chunk:", error);
-    }
-  };
-
-  const toggleMute = () => {
-    setIsMuted((prev) => !prev);
-  };
-
-  const disconnect = () => {
-    setIsConnecting(false);
-    setIsConnected(false);
-
-    if (processorRef.current) {
-      processorRef.current.disconnect();
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop());
-    }
-    if (socketRef.current) {
-      socketRef.current.close();
-    }
-    if (audioContextRef.current && audioContextRef.current.state !== "closed") {
-      audioContextRef.current.close().catch(() => {});
-    }
-  };
-
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
-    return () => disconnect();
-  }, []);
+    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [transcripts]);
 
-  if (!isConnecting) {
-    return (
-      <div className="flex flex-col items-center justify-center h-screen bg-gray-950 text-white font-mono">
-        <div className="bg-gray-900 p-10 rounded-2xl shadow-2xl border border-gray-800 flex flex-col items-center">
-          <h1 className="text-4xl font-bold mb-2 bg-linear-to-r from-blue-400 to-emerald-400 bg-clip-text text-transparent">
-            AeroVoiceAI
-          </h1>
-          <p className="text-gray-400 mb-8 font-sans">
-            Ready to connect directly to the Orchestrator.
-          </p>
-          <button
-            onClick={connect}
-            className="px-8 py-4 bg-blue-600 hover:bg-blue-500 rounded-xl font-bold transition-all shadow-[0_0_15px_rgba(37,99,235,0.5)] hover:shadow-[0_0_25px_rgba(37,99,235,0.7)] hover:scale-105"
-          >
-            Connect & Allow Mic
-          </button>
-        </div>
-      </div>
-    );
-  }
+  const isBusyTransition =
+    connectionState === "requesting_microphone" ||
+    connectionState === "connecting" ||
+    connectionState === "closing";
+  const isActive =
+    connectionState === "requesting_microphone" ||
+    connectionState === "connecting" ||
+    connectionState === "ready" ||
+    connectionState === "closing";
+  const status = getStatusBadge(connectionState);
 
   return (
-    <div className="flex flex-col items-center justify-center h-screen bg-gray-950 text-white">
-      <h1 className="text-3xl font-bold mb-2">AeroVoiceAI Edge Layer</h1>
+    <div className="min-h-screen bg-gray-950 text-white flex flex-col items-center justify-center p-4 sm:p-6">
+      <div className="w-full max-w-2xl bg-gray-900 border border-gray-800 rounded-2xl shadow-2xl p-6 sm:p-8 flex flex-col gap-6">
+        {/* Header */}
+        <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 border-b border-gray-800 pb-4">
+          <div>
+            <h1 className="text-3xl font-bold bg-linear-to-r from-blue-400 to-emerald-400 bg-clip-text text-transparent font-mono">
+              AeroVoiceAI
+            </h1>
+            <p className="text-sm text-gray-400 mt-1">
+              Real-time WebSocket voice assistant
+            </p>
+          </div>
+          <div className="flex items-center gap-3 font-mono text-xs sm:text-sm">
+            <span className={`${status.colorClass} flex items-center gap-1.5`}>
+              <span className="inline-block h-2 w-2 rounded-full bg-current" />
+              {status.label}
+            </span>
+            {connectionState === "ready" && (
+              <span className="text-gray-400 tabular-nums border border-gray-800 rounded-md px-2 py-0.5">
+                {formatDuration(elapsedSeconds)}
+              </span>
+            )}
+          </div>
+        </header>
 
-      <ConnectionStatus isConnected={isConnected} />
+        {/* Activity indicators */}
+        {connectionState === "ready" && (
+          <div className="flex flex-wrap gap-2 text-xs font-mono">
+            <span
+              className={`px-3 py-1 rounded-full border ${
+                isListening
+                  ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-300"
+                  : "border-gray-800 bg-gray-950 text-gray-500"
+              }`}
+            >
+              {isMuted ? "Mic muted" : "Listening"}
+            </span>
+            <span
+              className={`px-3 py-1 rounded-full border ${
+                isProcessing
+                  ? "border-blue-500/60 bg-blue-500/15 text-blue-300 animate-pulse"
+                  : "border-gray-800 bg-gray-950 text-gray-500"
+              }`}
+            >
+              Processing
+            </span>
+            <span
+              className={`px-3 py-1 rounded-full border ${
+                isSpeaking
+                  ? "border-amber-500/60 bg-amber-500/15 text-amber-300 animate-pulse"
+                  : "border-gray-800 bg-gray-950 text-gray-500"
+              }`}
+            >
+              Speaking
+            </span>
+          </div>
+        )}
 
-      <div className="bg-gray-900/80 backdrop-blur-sm border border-gray-800 p-4 rounded-2xl shadow-xl flex gap-4 mt-4">
-        <button
-          onClick={toggleMute}
-          className={`px-6 py-2 rounded-lg font-bold transition-colors ${
-            isMuted ? "bg-yellow-600 hover:bg-yellow-500" : "bg-gray-700 hover:bg-gray-600"
-          }`}
+        {/* Error banner */}
+        {errorMessage && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-500/40 bg-red-950/40 px-4 py-3 text-sm text-red-200"
+          >
+            {errorMessage}
+          </div>
+        )}
+
+        {/* Transcript area */}
+        <section
+          aria-label="Conversation transcript"
+          className="h-64 sm:h-72 overflow-y-auto rounded-xl border border-gray-800 bg-gray-950/70 p-4 flex flex-col gap-3"
         >
-          {isMuted ? "Unmute" : "Mute"}
-        </button>
+          {transcripts.length === 0 ? (
+            <p className="text-sm text-gray-500 m-auto text-center">
+              {connectionState === "ready"
+                ? "Start speaking to begin the conversation."
+                : "Your conversation transcript will appear here."}
+            </p>
+          ) : (
+            transcripts.map((entry) => (
+              <div
+                key={entry.key}
+                className={`flex flex-col ${
+                  entry.role === "user" ? "items-end" : "items-start"
+                }`}
+              >
+                <span className="text-[11px] uppercase tracking-wider text-gray-500 mb-1 font-mono">
+                  {entry.role === "user" ? "You" : "Aero"}
+                  {entry.isInterrupted
+                    ? " · interrupted"
+                    : !entry.isFinal
+                      ? " · live"
+                      : ""}
+                </span>
+                <p
+                  className={`max-w-[85%] rounded-2xl px-4 py-2 text-sm leading-relaxed ${
+                    entry.role === "user"
+                      ? "bg-blue-600/90 text-white"
+                      : "bg-gray-800 text-gray-100"
+                  } ${!entry.isFinal ? "opacity-80" : ""}`}
+                >
+                  {entry.text}
+                </p>
+              </div>
+            ))
+          )}
+          <div ref={transcriptEndRef} />
+        </section>
 
-        <button
-          onClick={disconnect}
-          className="px-6 py-2 rounded-lg font-bold bg-red-600 hover:bg-red-700 transition-colors"
-        >
-          Disconnect
-        </button>
+        {/* Controls */}
+        <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+          {!isActive ? (
+            <button
+              type="button"
+              onClick={connect}
+              className="px-7 py-3 bg-blue-600 hover:bg-blue-500 active:scale-[0.99] rounded-xl font-semibold transition-all shadow-[0_0_15px_rgba(37,99,235,0.45)] hover:shadow-[0_0_24px_rgba(37,99,235,0.65)]"
+            >
+              {connectionState === "error"
+                ? "Reconnect"
+                : "Start Conversation"}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={toggleMute}
+                disabled={connectionState !== "ready"}
+                aria-pressed={isMuted}
+                className={`px-6 py-2.5 rounded-xl font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                  isMuted
+                    ? "bg-yellow-600 hover:bg-yellow-500 text-white"
+                    : "bg-gray-700 hover:bg-gray-600 text-white"
+                }`}
+              >
+                {isMuted ? "Unmute Mic" : "Mute Mic"}
+              </button>
+
+              <button
+                type="button"
+                onClick={disconnect}
+                disabled={isBusyTransition && connectionState === "closing"}
+                className="px-6 py-2.5 rounded-xl font-semibold bg-red-600 hover:bg-red-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                {connectionState === "closing"
+                  ? "Ending…"
+                  : "End Conversation"}
+              </button>
+            </>
+          )}
+        </div>
       </div>
     </div>
   );

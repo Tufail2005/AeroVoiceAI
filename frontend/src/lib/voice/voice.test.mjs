@@ -1,0 +1,544 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import vm from "node:vm";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const TEST_DIST_DIR = path.resolve(
+  __dirname,
+  "../../../.voice-test-dist",
+);
+
+const {
+  AUDIO_FRAMING,
+  PCM_FRAME_BYTES,
+  PCM_FRAME_SAMPLES,
+  applyTranscriptEvent,
+  mapErrorCodeToMessage,
+  markTranscriptInterrupted,
+  normalizeWebSocketUrl,
+  parseServerEvent,
+} = await import(pathToFileURL(path.join(TEST_DIST_DIR, "protocol.js")).href);
+
+const { StreamingPCMResampler, float32ToInt16 } = await import(
+  pathToFileURL(path.join(TEST_DIST_DIR, "resampler.js")).href
+);
+
+const { PCMPlaybackManager, decodeFramedPCM, decodePCM16LEToFloat32 } =
+  await import(pathToFileURL(path.join(TEST_DIST_DIR, "playback.js")).href);
+
+function frameWithGeneration(generationId, pcmInt16) {
+  const payload = new Uint8Array(pcmInt16.buffer);
+  const out = new Uint8Array(4 + payload.byteLength);
+  const view = new DataView(out.buffer);
+  view.setUint32(0, generationId, false);
+  out.set(payload, 4);
+  return out.buffer;
+}
+
+function rms(samples) {
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) {
+    sum += samples[i] * samples[i];
+  }
+  return Math.sqrt(sum / Math.max(1, samples.length));
+}
+
+function createFakeAudioContext() {
+  let currentTime = 1.0;
+  const createdNodes = [];
+  return {
+    get currentTime() {
+      return currentTime;
+    },
+    set currentTime(val) {
+      currentTime = val;
+    },
+    state: "running",
+    destination: { kind: "destination" },
+    createdNodes,
+    createBuffer(channels, length, sampleRate) {
+      return {
+        numberOfChannels: channels,
+        length,
+        sampleRate,
+        duration: length / sampleRate,
+        data: null,
+        copyToChannel(src) {
+          this.data = new Float32Array(src);
+        },
+      };
+    },
+    createBufferSource() {
+      const node = {
+        buffer: null,
+        onended: null,
+        startedAt: null,
+        stopped: false,
+        disconnected: false,
+        connect() {},
+        disconnect() {
+          this.disconnected = true;
+        },
+        start(when = 0) {
+          this.startedAt = when;
+        },
+        stop() {
+          this.stopped = true;
+        },
+      };
+      createdNodes.push(node);
+      return node;
+    },
+  };
+}
+
+// --- Protocol & URL tests ---
+
+test("normalizeWebSocketUrl handles http, https, ws, wss, trailing slashes and rejects bad URLs", () => {
+  assert.equal(normalizeWebSocketUrl("http://localhost:8000"), "ws://localhost:8000/ws");
+  assert.equal(normalizeWebSocketUrl("http://localhost:8000/"), "ws://localhost:8000/ws");
+  assert.equal(normalizeWebSocketUrl("http://localhost:8000/ws"), "ws://localhost:8000/ws");
+  assert.equal(normalizeWebSocketUrl("http://localhost:8000/ws/"), "ws://localhost:8000/ws");
+  assert.equal(normalizeWebSocketUrl("https://api.example.com"), "wss://api.example.com/ws");
+  assert.equal(normalizeWebSocketUrl("ws://127.0.0.1:8000/ws"), "ws://127.0.0.1:8000/ws");
+  assert.equal(normalizeWebSocketUrl("wss://api.example.com/"), "wss://api.example.com/ws");
+
+  assert.throws(() => normalizeWebSocketUrl(""), /empty/i);
+  assert.throws(() => normalizeWebSocketUrl("ftp://example.com"), /protocol/i);
+  assert.throws(() => normalizeWebSocketUrl("http://user:pass@localhost:8000"), /credentials/i);
+  assert.throws(
+    () => normalizeWebSocketUrl("http://localhost:8000", "https:"),
+    /Insecure ws:\/\//i,
+  );
+  assert.throws(
+    () => normalizeWebSocketUrl("ws://localhost:8000", "https:"),
+    /Insecure ws:\/\//i,
+  );
+});
+
+test("parseServerEvent validates control events and rejects malformed payloads", () => {
+  assert.equal(parseServerEvent("not json"), null);
+  assert.equal(parseServerEvent("{}"), null);
+  assert.equal(parseServerEvent(JSON.stringify({ type: "unknown", session_id: "s1" })), null);
+  assert.equal(
+    parseServerEvent(JSON.stringify({ type: "transcript", session_id: "s1", role: "user" })),
+    null,
+  );
+
+  const ready = parseServerEvent(
+    JSON.stringify({
+      type: "session_ready",
+      session_id: "s1",
+      audio_in_sample_rate: 16000,
+      audio_out_sample_rate: 24000,
+      interruption_enabled: false,
+    }),
+  );
+  assert.equal(ready.type, "session_ready");
+  assert.equal(ready.session_id, "s1");
+
+  const errorEvent = parseServerEvent(
+    JSON.stringify({ type: "error", session_id: "s1", code: "server_busy", message: "busy" }),
+  );
+  assert.equal(errorEvent.code, "server_busy");
+  assert.match(mapErrorCodeToMessage("server_busy"), /already active/i);
+});
+
+test("applyTranscriptEvent deduplicates user interim/final and handles assistant streaming", () => {
+  let entries = [];
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    role: "user",
+    text: "hel",
+    is_final: false,
+  });
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    role: "user",
+    text: "hello there",
+    is_final: true,
+  });
+  // Late interim should never overwrite final.
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    role: "user",
+    text: "stale",
+    is_final: false,
+  });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].text, "hello there");
+  assert.equal(entries[0].isFinal, true);
+
+  // Assistant streaming deltas append; final replaces cleanly.
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    role: "assistant",
+    text: "Hi ",
+    is_final: false,
+  });
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    role: "assistant",
+    text: "there!",
+    is_final: false,
+  });
+  assert.equal(entries.length, 2);
+  assert.equal(entries[1].text, "Hi there!");
+
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    role: "assistant",
+    text: "Hi there!",
+    is_final: true,
+  });
+  assert.equal(entries.length, 2);
+  assert.equal(entries[1].text, "Hi there!");
+  assert.equal(entries[1].isFinal, true);
+});
+
+// --- Audio resampling & PCM tests ---
+
+test("float32ToInt16 clamps clipping and non-finite samples safely", () => {
+  assert.equal(float32ToInt16(0), 0);
+  assert.equal(float32ToInt16(1), 32767);
+  assert.equal(float32ToInt16(2.5), 32767);
+  assert.equal(float32ToInt16(-1), -32768);
+  assert.equal(float32ToInt16(-3.0), -32768);
+  assert.equal(float32ToInt16(Number.NaN), 0);
+  assert.equal(float32ToInt16(Number.POSITIVE_INFINITY), 0);
+});
+
+test("resampler converts 48000 Hz and 44100 Hz to 16000 Hz exact 640-byte frames with no drift", () => {
+  for (const inputRate of [48000, 44100]) {
+    const resampler = new StreamingPCMResampler(inputRate, 16000, PCM_FRAME_SAMPLES);
+    const seconds = 10;
+    const totalInput = inputRate * seconds;
+    const frames = [];
+
+    // Feed 128-sample Web Audio render quanta.
+    for (let offset = 0; offset < totalInput; offset += 128) {
+      const len = Math.min(128, totalInput - offset);
+      const chunk = new Float32Array(len);
+      for (let i = 0; i < len; i++) {
+        chunk[i] = 0.5 * Math.sin((2 * Math.PI * 1000 * (offset + i)) / inputRate);
+      }
+      resampler.process(chunk, (frame) => frames.push(frame));
+    }
+
+    const expectedOutput = 16000 * seconds;
+    const drift = Math.abs(resampler.emittedOutputSamples - expectedOutput);
+    assert.ok(drift <= 2, `Rate ${inputRate}: drift ${drift} exceeded 2 samples over ${seconds}s`);
+    assert.ok(frames.length > 0);
+    for (const frame of frames) {
+      assert.equal(frame.length, PCM_FRAME_SAMPLES);
+      assert.equal(frame.byteLength, PCM_FRAME_BYTES);
+    }
+  }
+});
+
+test("resampler anti-aliases high-frequency content above 8 kHz Nyquist", () => {
+  const inputRate = 48000;
+  const runTone = (freqHz) => {
+    const r = new StreamingPCMResampler(inputRate, 16000, PCM_FRAME_SAMPLES);
+    const total = inputRate; // 1 second
+    const chunk = new Float32Array(total);
+    for (let i = 0; i < total; i++) {
+      chunk[i] = 0.8 * Math.sin((2 * Math.PI * freqHz * i) / inputRate);
+    }
+    const samples = [];
+    r.process(chunk, (frame) => {
+      for (let i = 0; i < frame.length; i++) samples.push(frame[i] / 32768);
+    });
+    // Skip initial filter transient.
+    return rms(samples.slice(64));
+  };
+
+  const passbandRms = runTone(1000);
+  const stopbandRms = runTone(14000);
+  assert.ok(passbandRms > 0.4, `Expected strong 1 kHz passband, got ${passbandRms}`);
+  assert.ok(
+    stopbandRms < passbandRms * 0.05,
+    `Expected >26 dB stopband attenuation (14 kHz rms=${stopbandRms}, 1 kHz rms=${passbandRms})`,
+  );
+});
+
+// --- AudioWorklet script test ---
+
+test("capture-worklet emits 640-byte frames, stops on mute, and flushes partial buffer", () => {
+  let RegisteredProcessor = null;
+  const posted = [];
+  const context = {
+    sampleRate: 48000,
+    AudioWorkletProcessor: class {
+      constructor() {
+        this.port = {
+          onmessage: null,
+          postMessage: (msg) => posted.push(msg),
+        };
+      }
+    },
+    registerProcessor(_name, ctor) {
+      RegisteredProcessor = ctor;
+    },
+  };
+
+  const scriptPath = path.resolve(
+    __dirname,
+    "../../../public/audio/capture-worklet.js",
+  );
+  vm.runInNewContext(fs.readFileSync(scriptPath, "utf8"), context);
+  assert.ok(RegisteredProcessor, "Processor was not registered");
+
+  const proc = new RegisteredProcessor();
+  // Drop initial { type: "ready" } message.
+  posted.length = 0;
+
+  const quantum = new Float32Array(128).fill(0.25);
+  const outputQuantum = new Float32Array(128).fill(1.0);
+  for (let i = 0; i < 12; i++) {
+    proc.process([[quantum]], [[outputQuantum]]);
+  }
+  assert.ok(outputQuantum.every((s) => s === 0), "Worklet output must stay silent");
+  assert.ok(posted.length >= 1, "Expected at least one emitted frame");
+  assert.equal(posted[0].byteLength, PCM_FRAME_BYTES);
+
+  // Mute stops emission immediately and clears partial buffer.
+  const countBeforeMute = posted.length;
+  proc.port.onmessage({ data: { type: "set_muted", muted: true } });
+  const loudQuantum = new Float32Array(128).fill(0.9);
+  for (let i = 0; i < 20; i++) {
+    proc.process([[loudQuantum]], [[outputQuantum]]);
+  }
+  assert.equal(posted.length, countBeforeMute, "No frames may be emitted while muted");
+
+  // Unmuting with silence must NOT replay the loud muted audio.
+  proc.port.onmessage({ data: { type: "set_muted", muted: false } });
+  const silentQuantum = new Float32Array(128).fill(0);
+  for (let i = 0; i < 20; i++) {
+    proc.process([[silentQuantum]], [[outputQuantum]]);
+  }
+  assert.ok(posted.length > countBeforeMute);
+  for (let i = countBeforeMute; i < posted.length; i++) {
+    const view = new Int16Array(posted[i]);
+    assert.ok(view.every((s) => s === 0), "Unmuted silence must not contain buffered muted audio");
+  }
+});
+
+// --- Playback manager tests ---
+
+test("PCMPlaybackManager schedules continuous audio, ignores stale sessions, tracks underruns and clears cleanly", () => {
+  const ctx = createFakeAudioContext();
+  const states = [];
+  const underruns = [];
+  const manager = new PCMPlaybackManager({
+    onPlaybackStateChange: (playing) => states.push(playing),
+    onUnderrun: (ms) => underruns.push(ms),
+  });
+  manager.attachContext(ctx);
+  manager.setSession("sess-1");
+
+  // 2400 samples = 100 ms at 24 kHz
+  const chunk = new Int16Array(2400);
+  chunk.fill(16384);
+  const decoded = decodePCM16LEToFloat32(chunk.buffer);
+  assert.ok(Math.abs(decoded[0] - 0.5) < 0.001);
+
+  // Stale session chunk must be ignored.
+  assert.equal(manager.enqueue(chunk.buffer, "old-session"), false);
+  assert.equal(manager.activeNodeCount, 0);
+
+  // First two chunks schedule continuously back-to-back without overlap/gap.
+  assert.equal(manager.enqueue(chunk.buffer, "sess-1"), true);
+  assert.equal(manager.enqueue(chunk.buffer, "sess-1"), true);
+  assert.equal(manager.activeNodeCount, 2);
+  assert.deepEqual(states, [true]);
+
+  const [n1, n2] = ctx.createdNodes;
+  assert.ok(Math.abs(n2.startedAt - (n1.startedAt + 0.1)) < 1e-6);
+
+  // Simulate underrun by advancing clock past scheduled end.
+  ctx.currentTime = n2.startedAt + 0.25;
+  assert.equal(manager.enqueue(chunk.buffer, "sess-1"), true);
+  assert.equal(underruns.length, 1);
+
+  // clearPlayback stops & disconnects all scheduled nodes immediately.
+  manager.clearPlayback();
+  assert.equal(manager.activeNodeCount, 0);
+  assert.ok(n1.stopped && n1.disconnected);
+  assert.ok(n2.stopped && n2.disconnected);
+  assert.deepEqual(states, [true, false]);
+
+  // Normal onended completion sets speaking=false only when last node finishes.
+  assert.equal(manager.enqueue(chunk.buffer, "sess-1"), true);
+  assert.equal(manager.enqueue(chunk.buffer, "sess-1"), true);
+  const lastTwo = ctx.createdNodes.slice(-2);
+  lastTwo[0].onended();
+  assert.equal(states[states.length - 1], true);
+  lastTwo[1].onended();
+  assert.equal(states[states.length - 1], false);
+});
+
+// --- Milestone 1.3.2 framing & interruption tests ---
+
+test("decodeFramedPCM parses 4-byte uint32 BE header and rejects malformed frames", () => {
+  const samples = new Int16Array([1000, -1000, 2000, -2000]);
+  const framed = frameWithGeneration(9, samples);
+  const parsed = decodeFramedPCM(framed);
+  assert.ok(parsed);
+  assert.equal(parsed.generationId, 9);
+  assert.equal(parsed.pcm.byteLength, samples.byteLength);
+
+  assert.equal(decodeFramedPCM(new ArrayBuffer(2)), null);
+  assert.equal(decodeFramedPCM(frameWithGeneration(0, samples)), null);
+  assert.equal(decodeFramedPCM(new ArrayBuffer(5)), null);
+});
+
+test("parseServerEvent parses interruption and session_ready audio_framing", () => {
+  const ready = parseServerEvent(
+    JSON.stringify({
+      type: "session_ready",
+      session_id: "s1",
+      protocol_version: "1.3.2",
+      audio_framing: AUDIO_FRAMING,
+      interruption_enabled: true,
+    }),
+  );
+  assert.equal(ready.audio_framing, AUDIO_FRAMING);
+  assert.equal(ready.interruption_enabled, true);
+
+  const intr = parseServerEvent(
+    JSON.stringify({
+      type: "interruption",
+      session_id: "s1",
+      turn_id: 2,
+      generation_id: 3,
+      reason: "user_speech",
+    }),
+  );
+  assert.equal(intr.type, "interruption");
+  assert.equal(intr.generation_id, 3);
+  assert.equal(intr.reason, "user_speech");
+});
+
+test("markTranscriptInterrupted freezes interrupted entry against late deltas", () => {
+  let entries = applyTranscriptEvent([], {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    generation_id: 1,
+    role: "assistant",
+    text: "Hello ",
+    is_final: false,
+  });
+  entries = markTranscriptInterrupted(entries, "s1", 1);
+  assert.equal(entries[0].isInterrupted, true);
+  assert.equal(entries[0].isFinal, true);
+
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "s1",
+    turn_id: 1,
+    generation_id: 1,
+    role: "assistant",
+    text: "late tail",
+    is_final: false,
+  });
+  assert.equal(entries[0].text, "Hello ");
+});
+
+test("PCMPlaybackManager rejects late cancelled audio, handles rapid interruptions, and ignores delayed old interruption", () => {
+  const ctx = createFakeAudioContext();
+  const states = [];
+  const manager = new PCMPlaybackManager({
+    onPlaybackStateChange: (playing) => states.push(playing),
+  });
+  manager.attachContext(ctx);
+  manager.setSession("sess-int");
+
+  const chunk = new Int16Array(2400).fill(8192);
+  assert.equal(manager.enqueue(chunk.buffer, "sess-int", 1), true);
+  const g1Node = ctx.createdNodes[0];
+
+  // Interrupt generation 1 immediately.
+  const res1 = manager.handleInterruption(1);
+  assert.equal(res1.applied, true);
+  assert.equal(res1.clearedNodes, 1);
+  assert.equal(g1Node.stopped, true);
+  assert.equal(manager.activeNodeCount, 0);
+  assert.equal(states[states.length - 1], false);
+
+  // Rapid duplicate interruption of generation 1 is safe.
+  assert.equal(manager.handleInterruption(1).applied, true);
+
+  // Late chunk for cancelled generation 1 is rejected.
+  assert.equal(manager.enqueue(chunk.buffer, "sess-int", 1), false);
+  assert.equal(manager.staleFramesRejected, 1);
+
+  // Generation 2 plays cleanly.
+  assert.equal(manager.enqueue(chunk.buffer, "sess-int", 2), true);
+  assert.equal(manager.activeNodeCount, 1);
+  const g2Node = ctx.createdNodes[1];
+
+  // Delayed old interruption for generation 1 MUST NOT stop generation 2!
+  const staleIntr = manager.handleInterruption(1);
+  assert.equal(staleIntr.clearedNodes, 0);
+  assert.equal(g2Node.stopped, false);
+  assert.equal(manager.activeNodeCount, 1);
+
+  // Stale onended callback from g1Node must not affect g2 state.
+  if (g1Node.onended) g1Node.onended();
+  assert.equal(manager.activeNodeCount, 1);
+});
+
+test("PCMPlaybackManager sends playback_completed ack once after last node ends and suppresses on interruption", () => {
+  const ctx = createFakeAudioContext();
+  const acks = [];
+  const manager = new PCMPlaybackManager({
+    onGenerationPlaybackCompleted: (genId) => acks.push(genId),
+  });
+  manager.attachContext(ctx);
+  manager.setSession("sess-ack");
+
+  const chunk = new Int16Array(2400).fill(4096);
+  assert.equal(manager.enqueue(chunk.buffer, "sess-ack", 1), true);
+  assert.equal(manager.enqueue(chunk.buffer, "sess-ack", 1), true);
+  const [n1, n2] = ctx.createdNodes;
+
+  // End boundary received while audio is still playing -> NO ack yet!
+  manager.markGenerationEndReceived(1);
+  assert.deepEqual(acks, []);
+
+  // First node finishes -> still waiting for second node.
+  n1.onended();
+  assert.deepEqual(acks, []);
+
+  // Last node finishes -> ack sent ONCE.
+  n2.onended();
+  assert.deepEqual(acks, [1]);
+
+  // Duplicate end boundary does not send a second ack.
+  manager.markGenerationEndReceived(1);
+  assert.deepEqual(acks, [1]);
+
+  // Generation 2 interrupted before completion -> never sends playback_completed ack.
+  assert.equal(manager.enqueue(chunk.buffer, "sess-ack", 2), true);
+  const res = manager.handleInterruption(2);
+  assert.ok(res.scheduledDurationSecondsBeforeClear > 0);
+  manager.markGenerationEndReceived(2);
+  assert.deepEqual(acks, [1]);
+});
