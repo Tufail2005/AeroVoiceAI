@@ -177,10 +177,39 @@ async def set_transaction_identity(session: AsyncSession, user_id: uuid.UUID) ->
     uid = str(user_id)
     claims = json.dumps({"sub": uid, "role": "authenticated"}, separators=(",", ":"))
     await session.execute(
-        text("SELECT set_config('app.current_user_id', :uid, true)"),
-        {"uid": uid},
+        text(
+            "SELECT set_config('app.current_user_id', :uid, true), "
+            "set_config('request.jwt.claims', :claims, true)"
+        ),
+        {"uid": uid, "claims": claims},
     )
+
+
+async def set_transaction_identity_and_agent(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    agent_id: uuid.UUID,
+) -> None:
+    """Bind verified user and agent UUIDs in a single SQL round-trip."""
+    uid = str(user_id)
+    claims = json.dumps({"sub": uid, "role": "authenticated"}, separators=(",", ":"))
     await session.execute(
-        text("SELECT set_config('request.jwt.claims', :claims, true)"),
-        {"claims": claims},
+        text(
+            "SELECT set_config('app.current_user_id', :uid, true), "
+            "set_config('request.jwt.claims', :claims, true), "
+            "set_config('app.current_agent_id', :aid, true)"
+        ),
+        {"uid": uid, "claims": claims, "aid": str(agent_id)},
+    )
+
+
+async def set_transaction_agent_scope(session: AsyncSession, agent_id: uuid.UUID) -> None:
+    """Optionally bind a verified agent UUID to the current PostgreSQL transaction.
+
+    Adds defense-in-depth for retrieval queries alongside explicit WHERE filtering.
+    Automatically cleared on commit or rollback because ``is_local=true``.
+    """
+    await session.execute(
+        text("SELECT set_config('app.current_agent_id', :aid, true)"),
+        {"aid": str(agent_id)},
     )

@@ -533,6 +533,27 @@ async def voice_websocket(websocket: WebSocket) -> None:
         await _close_ws_safe(websocket, code=WS_INTERNAL_ERROR, reason="Provider unavailable")
         return
 
+    # Bidirectional admission control: avoid starting a voice call during active ingestion.
+    coordinator = getattr(websocket.app.state, "ingestion_coordinator", None)
+    if (
+        settings.rag_defer_ingestion_during_call
+        and coordinator is not None
+        and getattr(coordinator, "is_busy", False)
+    ):
+        logger.info("ws_rejected_ingestion_active")
+        await _send_json_safe(
+            websocket,
+            make_control_event(
+                "error",
+                session_id="",
+                code="knowledge_ingestion_active",
+                message="A document is currently being processed. Please wait a moment and try again.",
+                retryable=True,
+            ),
+        )
+        await _close_ws_safe(websocket, code=WS_TRY_AGAIN_LATER, reason="Ingestion active")
+        return
+
     released_session_id: str | None = None
     try:
         async with manager.acquire(
@@ -599,15 +620,30 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     t.add_done_callback(background_tasks.discard)
 
             try:
-                bundle = pipeline_factory(
-                    websocket=websocket,
-                    session_id=session_id,
-                    settings=settings,
-                    agent_config=agent_config,
-                    metrics=metrics,
-                    on_serializer_error=_on_serializer_error,
-                    on_end_session=_on_end_session,
-                )
+                pipeline_kwargs: dict[str, Any] = {
+                    "websocket": websocket,
+                    "session_id": session_id,
+                    "settings": settings,
+                    "agent_config": agent_config,
+                    "metrics": metrics,
+                    "on_serializer_error": _on_serializer_error,
+                    "on_end_session": _on_end_session,
+                }
+                retriever = getattr(websocket.app.state, "retriever", None)
+                if retriever is not None and pipeline_factory is _build_default_pipeline:
+                    has_ready_docs = False
+                    try:
+                        has_ready_docs = await retriever.has_ready_documents(
+                            user_id=user.user_id,
+                            organization_id=uuid.UUID(agent_config.organization_id),
+                            agent_id=uuid.UUID(agent_config.agent_id),
+                        )
+                    except Exception:
+                        has_ready_docs = False
+                    pipeline_kwargs["retriever"] = retriever
+                    pipeline_kwargs["user_id"] = user.user_id
+                    pipeline_kwargs["has_ready_documents"] = has_ready_docs
+                bundle = pipeline_factory(**pipeline_kwargs)
                 metrics.mark_pipeline_built()
                 err_task = asyncio.create_task(_drain_errors())
                 background_tasks.add(err_task)

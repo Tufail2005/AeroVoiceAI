@@ -21,16 +21,18 @@ END $$;
 GRANT USAGE ON SCHEMA public TO aerovoice_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.organizations TO aerovoice_runtime;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.agents TO aerovoice_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.documents TO aerovoice_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.document_chunks TO aerovoice_runtime;
 
 -- Ensure Data API roles cannot access AeroVoiceAI tables directly.
-REVOKE ALL ON TABLE public.organizations, public.agents FROM PUBLIC;
+REVOKE ALL ON TABLE public.organizations, public.agents, public.documents, public.document_chunks FROM PUBLIC;
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
-        REVOKE ALL ON TABLE public.organizations, public.agents FROM anon;
+        REVOKE ALL ON TABLE public.organizations, public.agents, public.documents, public.document_chunks FROM anon;
     END IF;
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
-        REVOKE ALL ON TABLE public.organizations, public.agents FROM authenticated;
+        REVOKE ALL ON TABLE public.organizations, public.agents, public.documents, public.document_chunks FROM authenticated;
     END IF;
 END $$;
 

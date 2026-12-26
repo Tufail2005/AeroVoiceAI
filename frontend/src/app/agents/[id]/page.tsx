@@ -4,9 +4,12 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { AgentForm } from "@/components/AgentForm";
+import { AgentKnowledge } from "@/components/AgentKnowledge";
 import { AppShell } from "@/components/AppShell";
 import { useAuth } from "@/components/AuthProvider";
 import { api, type Agent, type AgentPayload, type VoiceOption } from "@/lib/api";
+
+type AgentTab = "configuration" | "knowledge";
 
 function EditAgentContent() {
   const router = useRouter();
@@ -19,18 +22,29 @@ function EditAgentContent() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<AgentTab>("configuration");
 
   useEffect(() => {
     if (!accessToken || !agentId) return;
+    let active = true;
     Promise.all([api.getAgent(accessToken, agentId), api.listVoices(accessToken)])
       .then(([agentData, voiceList]) => {
+        if (!active) return;
         setAgent(agentData);
         setVoices(voiceList);
+        setError(null);
+        setSavedMessage(null);
       })
-      .catch((err) =>
-        setError(err instanceof Error ? err.message : "Failed to load agent."),
-      )
-      .finally(() => setLoading(false));
+      .catch((err) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : "Failed to load agent.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [accessToken, agentId]);
 
   const handleSave = async (payload: AgentPayload) => {
@@ -45,9 +59,11 @@ function EditAgentContent() {
     <div className="max-w-3xl mx-auto flex flex-col gap-6">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-white">Edit Agent</h1>
+          <h1 className="text-2xl font-bold text-white">
+            {agent ? agent.name : "Edit Agent"}
+          </h1>
           <p className="text-sm text-gray-400 mt-1">
-            Changes apply to subsequent voice sessions.
+            Configure instructions, voice, and private knowledge documents.
           </p>
         </div>
         {agent?.is_active && (
@@ -60,7 +76,43 @@ function EditAgentContent() {
         )}
       </div>
 
-      {savedMessage && (
+      {/* Tabs */}
+      {agent && (
+        <div
+          role="tablist"
+          aria-label="Agent settings sections"
+          className="flex items-center gap-2 border-b border-gray-800"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "configuration"}
+            onClick={() => setActiveTab("configuration")}
+            className={`px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${
+              activeTab === "configuration"
+                ? "border-blue-500 text-white"
+                : "border-transparent text-gray-400 hover:text-gray-200"
+            }`}
+          >
+            Configuration
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "knowledge"}
+            onClick={() => setActiveTab("knowledge")}
+            className={`px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${
+              activeTab === "knowledge"
+                ? "border-blue-500 text-white"
+                : "border-transparent text-gray-400 hover:text-gray-200"
+            }`}
+          >
+            Knowledge
+          </button>
+        </div>
+      )}
+
+      {savedMessage && activeTab === "configuration" && (
         <div
           role="status"
           className="rounded-xl border border-emerald-500/40 bg-emerald-950/30 px-4 py-3 text-sm text-emerald-200"
@@ -84,19 +136,23 @@ function EditAgentContent() {
         </div>
       ) : agent ? (
         <div className="rounded-2xl border border-gray-800 bg-gray-900 p-6 sm:p-8">
-          <AgentForm
-            initialValues={{
-              name: agent.name,
-              system_prompt: agent.system_prompt,
-              greeting_message: agent.greeting_message,
-              voice_id: agent.voice_id,
-              is_active: agent.is_active,
-            }}
-            voices={voices}
-            submitLabel="Save Changes"
-            onSubmit={handleSave}
-            onCancel={() => router.push("/agents")}
-          />
+          {activeTab === "configuration" ? (
+            <AgentForm
+              initialValues={{
+                name: agent.name,
+                system_prompt: agent.system_prompt,
+                greeting_message: agent.greeting_message,
+                voice_id: agent.voice_id,
+                is_active: agent.is_active,
+              }}
+              voices={voices}
+              submitLabel="Save Changes"
+              onSubmit={handleSave}
+              onCancel={() => router.push("/agents")}
+            />
+          ) : accessToken ? (
+            <AgentKnowledge accessToken={accessToken} agentId={agent.id} />
+          ) : null}
         </div>
       ) : null}
     </div>

@@ -61,14 +61,15 @@ docker stats aero-bench
 
 **Pass when** changing an agent’s prompt affects its next call without redeployment, and the other owner cannot read, change or connect to that agent using its ID.
 
-## 3. Document ingestion and grounded answers *(next development target)*
+## 3. Document ingestion and grounded answers *(complete locally)*
 
-- [ ] Limit uploads to small demo files, initially 5 MB and 10 PDF pages. Save originals privately. Track processing, ready and failed states. Process one file at a time and allow manual retry.
-- [ ] Read TXT directly and extract digital PDF text with pdfplumber. Use Gemini 3.5 Flash-Lite for the pricing table or difficult pages if quota permits. Check extracted prices against the source document before indexing. Flag unreadable rows instead of guessing.
-- [ ] Split on headings, paragraphs and sentences. Start with 350–500 tokens and 50 tokens of overlap within sections. Keep FAQ pairs intact. Repeat table headers, currency, units and page number with each row.
-- [ ] Generate one 768-dimensional vector per chunk with `gemini-embedding-2`. Store the text, model, page, document, agent access and organization in Supabase pgvector.
-- [ ] Search authorized chunks through cosine similarity and PostgreSQL full-text search. Merge ranks using reciprocal rank fusion and send the best 3–5 distinct chunks to the LLM. Keep page references for the UI.
-- [ ] Skip retrieval for greetings. Use recent context for follow-ups. When evidence is missing, say so. Exclude removed documents from future retrieval.
+- [x] Limit uploads to small demo files (`MAX_UPLOAD_SIZE_MB=5`, `MAX_DOCUMENT_PAGES=30`). Save originals privately in `agent-knowledge`. Track `pending`, `processing`, `ready`, `failed`, and `deleting` states. Process one file at a time with atomic bidirectional admission control and manual retry.
+- [x] Read TXT directly and extract digital PDF text with pdfplumber (page-by-page cache flush). Use Gemini 3.5 Flash-Lite selectively for complex/scanned pages with strict JSON schema and numerical integrity checks.
+- [x] Split on headings, paragraphs, sentences, FAQ pairs, and table rows (350–500 target tokens, 50 overlap within section). Repeat table headers, section, and page number with each row.
+- [x] Generate one 768-dimensional vector per chunk with `gemini-embedding-2` REST API (lifespan-managed pooled `httpx.AsyncClient`). Store text, model provenance, page, document, agent, and organization in Supabase `pgvector` (`0002_documents_and_rag`) with RLS and `app.current_agent_id` scoping.
+- [x] Search authorized chunks through exact cosine similarity and PostgreSQL full-text search (GIN `search_vector`) in a single transaction. Merge ranks using Reciprocal Rank Fusion (RRF, `k=60`) and inject top 3–5 distinct chunks ephemerally per turn with explicit evidence-aware grounding rules (absence of info ≠ "no"). Emit generation-scoped `knowledge_sources` events for Playground UI.
+- [x] Skip retrieval for greetings/fillers/pause commands/no ready docs. Expand short follow-ups using recent context. Handle insufficient evidence, cancellation on interruption, and exclude deleted documents immediately.
+- [x] Verify live RAG voice call, live Groq grounding, isolated Playwright (8/8 screenshots), and real-workload Docker `512 MiB` / `0.1 vCPU` benchmark (`cgroup_peak=279.98 MiB`, `oom=0`; see [docs/benchmarks/milestone-3.md](benchmarks/milestone-3.md)).
 
 **Pass when** “How much is a root canal?” returns the fixture’s exact price, “How long does it take?” retrieves the matching duration, and an unsupported question produces no invented answer.
 

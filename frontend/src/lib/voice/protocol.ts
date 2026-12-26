@@ -184,6 +184,35 @@ export interface ServerErrorEvent {
   retryable?: boolean;
 }
 
+export type EvidenceStatus =
+  | "sufficient"
+  | "weak"
+  | "insufficient"
+  | "skipped"
+  | "unavailable";
+
+export interface KnowledgeSource {
+  source_id: string;
+  document_id: string;
+  document_title: string;
+  page_start: number | null;
+  page_end: number | null;
+  section_title: string | null;
+  excerpt: string;
+  chunk_type: string;
+  verified?: boolean;
+}
+
+export interface KnowledgeSourcesEvent {
+  type: "knowledge_sources";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+  evidence_status: EvidenceStatus;
+  source_count: number;
+  sources: KnowledgeSource[];
+}
+
 export interface SessionEndEvent {
   type: "session_end";
   session_id: string;
@@ -196,6 +225,7 @@ export type ServerEvent =
   | TurnStartedEvent
   | TurnCompletedEvent
   | InterruptionEvent
+  | KnowledgeSourcesEvent
   | ServerErrorEvent
   | SessionEndEvent;
 
@@ -355,6 +385,56 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         generation_id: generationId,
         reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
       };
+    case "knowledge_sources": {
+      const validStatuses = new Set([
+        "sufficient",
+        "weak",
+        "insufficient",
+        "skipped",
+        "unavailable",
+      ]);
+      const status =
+        typeof parsed.evidence_status === "string" &&
+        validStatuses.has(parsed.evidence_status)
+          ? (parsed.evidence_status as EvidenceStatus)
+          : "unavailable";
+      const rawSources = Array.isArray(parsed.sources) ? parsed.sources : [];
+      const sources: KnowledgeSource[] = [];
+      for (const item of rawSources) {
+        if (!isObject(item)) continue;
+        if (
+          typeof item.document_id !== "string" ||
+          typeof item.document_title !== "string" ||
+          typeof item.excerpt !== "string"
+        ) {
+          continue;
+        }
+        sources.push({
+          source_id: typeof item.source_id === "string" ? item.source_id : "",
+          document_id: item.document_id,
+          document_title: item.document_title,
+          page_start: typeof item.page_start === "number" ? item.page_start : null,
+          page_end: typeof item.page_end === "number" ? item.page_end : null,
+          section_title:
+            typeof item.section_title === "string" ? item.section_title : null,
+          excerpt: item.excerpt,
+          chunk_type: typeof item.chunk_type === "string" ? item.chunk_type : "text",
+          verified: typeof item.verified === "boolean" ? item.verified : false,
+        });
+      }
+      return {
+        type: "knowledge_sources",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+        evidence_status: status,
+        source_count:
+          typeof parsed.source_count === "number"
+            ? parsed.source_count
+            : sources.length,
+        sources,
+      };
+    }
     case "error": {
       if (typeof parsed.code !== "string" || typeof parsed.message !== "string") {
         return null;

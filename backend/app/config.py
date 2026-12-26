@@ -78,10 +78,20 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-20b"
 
-    # Supabase Auth & PostgreSQL (Milestone 2)
+    # Gemini (Milestone 3)
+    gemini_api_key: SecretStr | None = None
+    gemini_embedding_model: str = "gemini-embedding-2"
+    gemini_embedding_dimensions: int = Field(default=768, ge=64, le=3072)
+    gemini_document_model: str = "gemini-3.5-flash-lite"
+    gemini_timeout_seconds: float = Field(default=25.0, gt=0.0, le=120.0)
+    gemini_embedding_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+
+    # Supabase Auth, Storage & PostgreSQL (Milestones 2–3)
     supabase_url: str | None = None
     supabase_publishable_key: SecretStr | None = None
+    supabase_secret_key: SecretStr | None = None
     supabase_jwt_secret: SecretStr | None = None
+    supabase_storage_bucket: str = "agent-knowledge"
     database_url: SecretStr | None = None
     migration_database_url: SecretStr | None = None
     db_pool_size: int = Field(default=2, ge=1, le=20)
@@ -101,16 +111,32 @@ class Settings(BaseSettings):
     vad_stop_secs: float = Field(default=0.60, ge=0.1, le=5.0)
     vad_min_volume: float = Field(default=0.60, ge=0.0, le=1.0)
 
-    # Resource limits
+    # Resource & knowledge limits
     max_concurrent_sessions: int = Field(default=1, ge=1, le=100)
     max_session_duration_seconds: int = Field(default=180, ge=1, le=3600)
     max_ws_message_bytes: int = Field(default=64 * 1024, ge=64, le=1024 * 1024)
+    max_upload_size_mb: int = Field(default=5, ge=1, le=50)
+    max_document_pages: int = Field(default=30, ge=1, le=200)
+    max_extracted_chars: int = Field(default=500_000, ge=10_000, le=2_000_000)
+
+    # RAG & retrieval configuration (Milestone 3)
+    rag_enabled: bool = True
+    rag_retrieval_timeout_seconds: float = Field(default=8.0, gt=0.1, le=20.0)
+    rag_top_k_candidates: int = Field(default=10, ge=3, le=50)
+    rag_final_k: int = Field(default=5, ge=1, le=10)
+    rag_rrf_k: int = Field(default=60, ge=1, le=200)
+    rag_chunk_target_tokens: int = Field(default=420, ge=100, le=1000)
+    rag_chunk_overlap_tokens: int = Field(default=50, ge=0, le=200)
+    rag_max_chunk_tokens: int = Field(default=650, ge=200, le=2000)
+    rag_defer_ingestion_during_call: bool = True
 
     @field_validator(
         "deepgram_api_key",
         "groq_api_key",
+        "gemini_api_key",
         "supabase_url",
         "supabase_publishable_key",
+        "supabase_secret_key",
         "supabase_jwt_secret",
         "database_url",
         "migration_database_url",
@@ -166,6 +192,23 @@ class Settings(BaseSettings):
         except ValueError:
             return False
         return normalized in self.cors_origins
+
+    @property
+    def is_gemini_configured(self) -> bool:
+        return bool(self.gemini_api_key and self.gemini_api_key.get_secret_value().strip())
+
+    @property
+    def is_storage_configured(self) -> bool:
+        return bool(
+            self.supabase_url
+            and self.supabase_url.strip()
+            and self.supabase_secret_key
+            and self.supabase_secret_key.get_secret_value().strip()
+        )
+
+    @property
+    def max_upload_size_bytes(self) -> int:
+        return self.max_upload_size_mb * 1024 * 1024
 
     @property
     def is_database_configured(self) -> bool:

@@ -17,8 +17,10 @@ Logical processor order:
 No Silero VAD, no Smart Turn, no automatic interruption/barge-in, no tool calling.
 """
 
+import asyncio
 import re
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -586,19 +588,29 @@ class _InboundEventProcessor(FrameProcessor):
 
 
 class _PreLLMEventProcessor(FrameProcessor):
-    """Suppresses standalone pause commands and allocates generation ownership before LLM."""
+    """Suppresses standalone pause commands, allocates generation ownership, and runs per-turn RAG."""
 
     def __init__(
         self,
         *,
+        session_id: str = "",
         session_metrics: SessionMetrics,
         context: LLMContext,
         enable_interruption: bool = False,
+        retriever: Any = None,
+        user_id: uuid.UUID | None = None,
+        agent_config: AgentConfig | None = None,
+        has_ready_documents: bool = False,
     ) -> None:
         super().__init__()
+        self._session_id = session_id or session_metrics.session_id
         self._session_metrics = session_metrics
         self._context = context
         self._enable_interruption = enable_interruption
+        self._retriever = retriever
+        self._user_id = user_id
+        self._agent_config = agent_config
+        self._has_ready_documents = has_ready_documents
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -628,13 +640,130 @@ class _PreLLMEventProcessor(FrameProcessor):
             rec = self._session_metrics.start_generation(
                 turn_id=turn_id, user_message_ref=user_ref
             )
+
+            # Optional per-turn RAG retrieval before sending context to Groq LLM.
+            outbound_frame = frame
+            user_text = (
+                user_ref.get("content", "")
+                if user_ref is not None and isinstance(user_ref.get("content"), str)
+                else ""
+            )
+            if (
+                self._retriever is not None
+                and self._user_id is not None
+                and self._agent_config is not None
+            ):
+                from app.rag.retrieval import (
+                    expand_followup_query,
+                    format_knowledge_context,
+                    should_retrieve,
+                )
+
+                need_rag, skip_reason = should_retrieve(
+                    user_text, has_ready_documents=self._has_ready_documents
+                )
+                if not need_rag:
+                    self._session_metrics.log_event(
+                        "retrieval_skipped",
+                        turn_id=rec.turn_id,
+                        generation_id=rec.generation_id,
+                        retrieval_skip_reason=skip_reason,
+                    )
+                else:
+                    self._session_metrics.log_event(
+                        "retrieval_requested",
+                        turn_id=rec.turn_id,
+                        generation_id=rec.generation_id,
+                    )
+                    expanded_query = expand_followup_query(user_text, messages)
+                    try:
+                        rag_result = await self._retriever.retrieve(
+                            user_id=self._user_id,
+                            organization_id=uuid.UUID(self._agent_config.organization_id),
+                            agent_id=uuid.UUID(self._agent_config.agent_id),
+                            query=expanded_query,
+                        )
+                    except asyncio.CancelledError:
+                        self._session_metrics.log_event(
+                            "retrieval_cancelled",
+                            turn_id=rec.turn_id,
+                            generation_id=rec.generation_id,
+                        )
+                        raise
+                    except Exception as exc:
+                        self._session_metrics.log_event(
+                            "retrieval_error",
+                            turn_id=rec.turn_id,
+                            generation_id=rec.generation_id,
+                            exception_type=type(exc).__name__,
+                        )
+                        rag_result = None
+
+                    # Discard stale retrieval results if user interrupted while retrieving.
+                    if self._session_metrics.is_generation_terminal_or_stale(rec.generation_id):
+                        self._session_metrics.log_event(
+                            "retrieval_cancelled",
+                            turn_id=rec.turn_id,
+                            generation_id=rec.generation_id,
+                            reason="generation_invalidated",
+                        )
+                        return
+
+                    if rag_result is not None:
+                        prep_start = time.perf_counter()
+                        knowledge_block = format_knowledge_context(rag_result)
+                        if knowledge_block:
+                            # Ephemeral per-turn LLMContext so retrieved chunks are never
+                            # permanently stored in conversation history.
+                            turn_messages = list(messages)
+                            insert_at = user_idx if user_idx is not None else len(turn_messages)
+                            turn_messages.insert(
+                                insert_at,
+                                {"role": "system", "content": knowledge_block},
+                            )
+                            outbound_frame = LLMContextFrame(
+                                context=LLMContext(messages=turn_messages)
+                            )
+                        prep_ms = round((time.perf_counter() - prep_start) * 1000.0, 2)
+                        sources = [c.to_source_reference() for c in rag_result.chunks]
+                        self._session_metrics.log_event(
+                            "retrieval_completed",
+                            turn_id=rec.turn_id,
+                            generation_id=rec.generation_id,
+                            query_embedding_ms=rag_result.query_embedding_ms,
+                            vector_search_ms=rag_result.vector_search_ms,
+                            full_text_search_ms=rag_result.full_text_search_ms,
+                            fusion_ms=rag_result.fusion_ms,
+                            retrieval_total_ms=rag_result.retrieval_total_ms,
+                            knowledge_context_preparation_ms=prep_ms,
+                            retrieved_chunk_count=rag_result.semantic_candidates + rag_result.fts_candidates,
+                            selected_source_count=len(sources),
+                            evidence_status=rag_result.status,
+                            retrieval_error=rag_result.error_code,
+                        )
+                        await self.push_frame(
+                            OutputTransportMessageUrgentFrame(
+                                message=make_control_event(
+                                    "knowledge_sources",
+                                    session_id=self._session_id,
+                                    turn_id=rec.turn_id,
+                                    generation_id=rec.generation_id,
+                                    evidence_status=rag_result.status,
+                                    source_count=len(sources),
+                                    sources=sources,
+                                )
+                            )
+                        )
+
             self._session_metrics.mark_llm_request_started(rec.generation_id)
             self._session_metrics.log_event(
                 "new_user_turn_committed",
                 turn_id=rec.turn_id,
                 generation_id=rec.generation_id,
             )
-            _tag_frame(frame, turn_id=rec.turn_id, generation_id=rec.generation_id)
+            _tag_frame(outbound_frame, turn_id=rec.turn_id, generation_id=rec.generation_id)
+            await self.push_frame(outbound_frame, direction)
+            return
         await self.push_frame(frame, direction)
 
 
@@ -1147,6 +1276,9 @@ def build_voice_pipeline(
     services: tuple[Any, Any, Any] | None = None,
     on_serializer_error: Callable[[str, str], None] | None = None,
     on_end_session: Callable[[], None] | None = None,
+    retriever: Any = None,
+    user_id: uuid.UUID | None = None,
+    has_ready_documents: bool = False,
 ) -> VoicePipelineBundle:
     """Build an isolated single-session Pipecat pipeline.
 
@@ -1248,9 +1380,14 @@ def build_voice_pipeline(
         enable_interruption=settings.enable_interruption,
     )
     pre_llm_tap = _PreLLMEventProcessor(
+        session_id=session_id,
         session_metrics=session_metrics,
         context=context,
         enable_interruption=settings.enable_interruption,
+        retriever=retriever,
+        user_id=user_id,
+        agent_config=agent_config,
+        has_ready_documents=has_ready_documents,
     )
     outbound_tap = _OutboundEventProcessor(
         session_id=session_id,

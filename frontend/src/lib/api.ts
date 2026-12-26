@@ -38,6 +38,27 @@ export interface AgentPayload {
   is_active: boolean;
 }
 
+export type DocumentStatus = "pending" | "processing" | "ready" | "failed" | "deleting";
+
+export interface AgentDocument {
+  id: string;
+  organization_id: string;
+  agent_id: string;
+  original_filename: string;
+  display_title: string;
+  content_type: "application/pdf" | "text/plain";
+  file_size_bytes: number;
+  status: DocumentStatus;
+  page_count: number | null;
+  chunk_count: number;
+  failure_code: string | null;
+  sanitized_failure_message: string | null;
+  processing_started_at: string | null;
+  processed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -146,6 +167,73 @@ export const api = {
     }),
   deleteAgent: (token: string, agentId: string) =>
     apiRequest<void>(`/api/agents/${agentId}`, token, {
+      method: "DELETE",
+    }),
+  listDocuments: (token: string, agentId: string) =>
+    apiRequest<AgentDocument[]>(`/api/agents/${agentId}/documents`, token),
+  getDocument: (token: string, agentId: string, documentId: string) =>
+    apiRequest<AgentDocument>(
+      `/api/agents/${agentId}/documents/${documentId}`,
+      token,
+    ),
+  uploadDocument: async (
+    token: string,
+    agentId: string,
+    file: File,
+    displayTitle?: string,
+  ): Promise<AgentDocument> => {
+    const form = new FormData();
+    form.append("file", file);
+    if (displayTitle?.trim()) {
+      form.append("display_title", displayTitle.trim());
+    }
+    const url = `${getBackendBaseUrl()}/api/agents/${agentId}/documents`;
+    let response: Response;
+    try {
+      response = await fetch(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        body: form,
+      });
+    } catch {
+      throw new ApiError(0, "network_error", "Unable to reach the AeroVoiceAI server.");
+    }
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    if (!response.ok) {
+      const detail =
+        typeof body === "object" && body !== null && "detail" in body
+          ? (body as { detail: unknown }).detail
+          : null;
+      if (typeof detail === "object" && detail !== null) {
+        const code =
+          "code" in detail && typeof (detail as { code: unknown }).code === "string"
+            ? (detail as { code: string }).code
+            : "upload_failed";
+        const message =
+          "message" in detail && typeof (detail as { message: unknown }).message === "string"
+            ? (detail as { message: string }).message
+            : `Upload failed (${response.status}).`;
+        throw new ApiError(response.status, code, message);
+      }
+      throw new ApiError(response.status, "upload_failed", `Upload failed (${response.status}).`);
+    }
+    return body as AgentDocument;
+  },
+  retryDocument: (token: string, agentId: string, documentId: string) =>
+    apiRequest<AgentDocument>(
+      `/api/agents/${agentId}/documents/${documentId}/retry`,
+      token,
+      { method: "POST" },
+    ),
+  deleteDocument: (token: string, agentId: string, documentId: string) =>
+    apiRequest<void>(`/api/agents/${agentId}/documents/${documentId}`, token, {
       method: "DELETE",
     }),
 };
