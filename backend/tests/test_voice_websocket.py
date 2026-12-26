@@ -2,15 +2,60 @@
 
 import asyncio
 import json
+import time
+import uuid
 from types import SimpleNamespace
 from typing import Any
 
+import jwt
 import pytest
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from app.config import Settings
 from app.main import create_app
+from app.voice.pipeline import AgentConfig
+
+_TEST_JWT_SECRET = "ws-unit-test-hs256-secret-32-bytes!"
+_TEST_SUPABASE_URL = "https://example.supabase.co"
+_TEST_USER_ID = uuid.uuid4()
+_TEST_AGENT_ID = uuid.uuid4()
+
+
+def _auth_frame() -> str:
+    now = int(time.time())
+    token = jwt.encode(
+        {
+            "sub": str(_TEST_USER_ID),
+            "aud": "authenticated",
+            "iss": f"{_TEST_SUPABASE_URL}/auth/v1",
+            "iat": now - 5,
+            "exp": now + 3600,
+        },
+        _TEST_JWT_SECRET,
+        algorithm="HS256",
+    )
+    return json.dumps(
+        {
+            "type": "authenticate",
+            "access_token": token,
+            "agent_id": str(_TEST_AGENT_ID),
+        }
+    )
+
+
+async def _test_agent_loader(_db: Any, _user: Any, _agent_id: uuid.UUID):
+    return (
+        AgentConfig(
+            agent_id=str(_TEST_AGENT_ID),
+            organization_id=str(uuid.uuid4()),
+            name="Test Agent",
+            system_prompt="You are a test agent.",
+            greeting_message=None,
+            voice_id="aura-asteria-en",
+        ),
+        None,
+    )
 
 
 class _StubTask:
@@ -95,11 +140,19 @@ def _settings(**overrides: Any) -> Settings:
         "frontend_url": "http://localhost:3000",
         "deepgram_api_key": "dg-test",
         "groq_api_key": "groq-test",
+        "supabase_url": _TEST_SUPABASE_URL,
+        "supabase_jwt_secret": _TEST_JWT_SECRET,
         "max_concurrent_sessions": 1,
         "max_session_duration_seconds": 5,
     }
     base.update(overrides)
     return Settings(_env_file=None, **base)
+
+
+def _configure_app(app: Any, factory: Any | None = None) -> None:
+    app.state.agent_loader = _test_agent_loader
+    if factory is not None:
+        app.state.voice_pipeline_factory = factory
 
 
 def test_invalid_and_missing_origin_rejected() -> None:
@@ -119,7 +172,9 @@ def test_invalid_and_missing_origin_rejected() -> None:
 def test_missing_provider_credentials_returns_error() -> None:
     app = create_app(_settings(deepgram_api_key=None, groq_api_key=None))
     with TestClient(app) as client:
+        _configure_app(app)
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_auth_frame())
             msg = json.loads(ws.receive_text())
             assert msg["type"] == "error"
             assert msg["code"] == "provider_unavailable"
@@ -138,8 +193,9 @@ def test_valid_origin_session_lifecycle_and_cleanup() -> None:
 
     app = create_app(_settings())
     with TestClient(app) as client:
-        app.state.voice_pipeline_factory = factory
+        _configure_app(app, factory)
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_auth_frame())
             msg = json.loads(ws.receive_text())
             assert msg["type"] == "session_end"
             assert msg["reason"] == "completed"
@@ -159,10 +215,12 @@ def test_concurrent_session_rejected() -> None:
         return _make_bundle(kwargs["session_id"], mode="wait")
 
     with TestClient(app) as client:
-        app.state.voice_pipeline_factory = factory
+        _configure_app(app, factory)
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws1:
+            ws1.send_text(_auth_frame())
             assert client.get("/health").json()["active_sessions"] == 1
             with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws2:
+                ws2.send_text(_auth_frame())
                 msg = json.loads(ws2.receive_text())
                 assert msg["type"] == "error"
                 assert msg["code"] == "server_busy"
@@ -181,8 +239,9 @@ def test_session_timeout_emits_error_and_releases_slot() -> None:
         return _make_bundle(kwargs["session_id"], mode="sleep", delay=5.0)
 
     with TestClient(app) as client:
-        app.state.voice_pipeline_factory = factory
+        _configure_app(app, factory)
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_auth_frame())
             err = json.loads(ws.receive_text())
             assert err["type"] == "error"
             assert err["code"] == "session_timeout"
@@ -200,8 +259,9 @@ def test_provider_init_failure_sanitizes_error_and_releases_slot() -> None:
         raise RuntimeError("Invalid API key sk-secret-12345")
 
     with TestClient(app) as client:
-        app.state.voice_pipeline_factory = failing_factory
+        _configure_app(app, failing_factory)
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_auth_frame())
             err = json.loads(ws.receive_text())
             assert err["type"] == "error"
             assert err["code"] == "provider_authentication_failed"
@@ -224,8 +284,9 @@ def test_mid_session_provider_failure_sanitizes_error_and_cleans_up() -> None:
 
     app = create_app(_settings())
     with TestClient(app) as client:
-        app.state.voice_pipeline_factory = factory
+        _configure_app(app, factory)
         with client.websocket_connect("/ws", headers={"Origin": "http://localhost:3000"}) as ws:
+            ws.send_text(_auth_frame())
             err = json.loads(ws.receive_text())
             assert err["type"] == "error"
             assert err["code"] == "pipeline_error"

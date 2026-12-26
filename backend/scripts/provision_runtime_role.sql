@@ -1,0 +1,38 @@
+-- Provision least-privileged runtime database role for AeroVoiceAI FastAPI backend.
+-- Run this as the database owner / migration role AFTER running Alembic migrations.
+-- NEVER hardcode a password in source control. Replace <STRONG_RANDOM_PASSWORD> interactively
+-- or via psql variable: psql "$MIGRATION_DATABASE_URL" -v runtime_password="'...'" -f scripts/provision_runtime_role.sql
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aerovoice_runtime') THEN
+        CREATE ROLE aerovoice_runtime
+            LOGIN
+            NOSUPERUSER
+            NOCREATEDB
+            NOCREATEROLE
+            NOREPLICATION
+            NOBYPASSRLS
+            NOINHERIT;
+    END IF;
+END $$;
+
+-- Grant only the minimum required schema and table privileges (no DDL, no ownership).
+GRANT USAGE ON SCHEMA public TO aerovoice_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.organizations TO aerovoice_runtime;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.agents TO aerovoice_runtime;
+
+-- Ensure Data API roles cannot access AeroVoiceAI tables directly.
+REVOKE ALL ON TABLE public.organizations, public.agents FROM PUBLIC;
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+        REVOKE ALL ON TABLE public.organizations, public.agents FROM anon;
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+        REVOKE ALL ON TABLE public.organizations, public.agents FROM authenticated;
+    END IF;
+END $$;
+
+-- Set password separately using a secret generated outside Git:
+-- ALTER ROLE aerovoice_runtime WITH PASSWORD '<STRONG_RANDOM_PASSWORD>';

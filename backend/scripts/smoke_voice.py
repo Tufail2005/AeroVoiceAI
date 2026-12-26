@@ -91,6 +91,15 @@ async def send_utterance(ws: websockets.ClientConnection, pcm: bytes, trailing_s
 
 
 async def run_smoke(args: argparse.Namespace) -> None:
+    import os
+
+    access_token = (args.access_token or os.getenv("SMOKE_ACCESS_TOKEN", "")).strip()
+    agent_id = (args.agent_id or os.getenv("SMOKE_AGENT_ID", "")).strip()
+    if not access_token or not agent_id:
+        raise SystemExit(
+            "Authenticated /ws requires --access-token (or SMOKE_ACCESS_TOKEN) and --agent-id (or SMOKE_AGENT_ID)."
+        )
+
     pcm1 = load_pcm16_16khz_mono(Path(args.wav))
     pcm2 = load_pcm16_16khz_mono(Path(args.wav2)) if args.wav2 else None
 
@@ -102,6 +111,16 @@ async def run_smoke(args: argparse.Namespace) -> None:
     embedded_riff_found = False
 
     async with websockets.connect(args.ws_url, origin=args.origin) as ws:
+        # Never log access_token.
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "authenticate",
+                    "access_token": access_token,
+                    "agent_id": agent_id,
+                }
+            )
+        )
         async def reader() -> None:
             nonlocal first_audio_at, embedded_riff_found
             try:
@@ -184,6 +203,8 @@ def main() -> None:
     parser.add_argument("--ws-url", default="ws://localhost:8000/ws")
     parser.add_argument("--health-url", default="http://localhost:8000/health")
     parser.add_argument("--origin", default="http://localhost:3000")
+    parser.add_argument("--access-token", default="", help="Supabase access token (or SMOKE_ACCESS_TOKEN env)")
+    parser.add_argument("--agent-id", default="", help="Authorized agent UUID (or SMOKE_AGENT_ID env)")
     parser.add_argument("--wav", required=True, help="Path to spoken English WAV file")
     parser.add_argument("--wav2", help="Optional second utterance WAV file in same session")
     default_output = Path(__file__).resolve().parent.parent / ".artifacts" / "audio" / "reply_24k.wav"

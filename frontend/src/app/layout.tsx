@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { AuthProvider } from "@/components/AuthProvider";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -13,15 +14,9 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "AeroVoiceAI | Real-Time Voice Agent",
+  title: "AeroVoiceAI | Voice Agent Platform",
   description:
-    "A low-latency conversational voice AI platform built with Next.js, FastAPI, and WebSockets.",
-  openGraph: {
-    title: "AeroVoiceAI | Real-Time Voice Agent",
-    description:
-      "A low-latency conversational voice AI platform built with Next.js, FastAPI, and WebSockets.",
-    type: "website",
-  },
+    "Configure and test multi-tenant real-time English voice agents with Next.js, FastAPI, and Pipecat.",
 };
 
 export default function RootLayout({
@@ -32,9 +27,9 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased`}
+        className={`${geistSans.variable} ${geistMono.variable} antialiased bg-gray-950 text-white`}
       >
-        {children}
+        <AuthProvider>{children}</AuthProvider>
       </body>
     </html>
   );

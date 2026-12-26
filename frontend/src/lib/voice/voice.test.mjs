@@ -664,3 +664,26 @@ test("connection lifecycle handles slow init, disconnect during init, stale time
   assert.equal(lc.isStale(a3), true);
   assert.equal(lc.handleSessionReady(a3), false);
 });
+
+test("parseServerEvent handles Milestone 2 agent metadata and auth error codes", () => {
+  const ready = parseServerEvent(
+    JSON.stringify({
+      type: "session_ready",
+      session_id: "s-m2",
+      protocol_version: "1.3.2",
+      audio_framing: AUDIO_FRAMING,
+      agent_id: "11111111-1111-1111-1111-111111111111",
+      agent_name: "Dental Receptionist",
+      voice_id: "aura-luna-en",
+    }),
+  );
+  assert.equal(ready.agent_id, "11111111-1111-1111-1111-111111111111");
+  assert.equal(ready.agent_name, "Dental Receptionist");
+  assert.equal(ready.voice_id, "aura-luna-en");
+
+  assert.match(mapErrorCodeToMessage("auth_required"), /sign in/i);
+  assert.match(mapErrorCodeToMessage("token_expired"), /expired/i);
+  assert.match(mapErrorCodeToMessage("auth_timeout"), /timed out/i);
+  assert.match(mapErrorCodeToMessage("agent_inactive"), /inactive/i);
+  assert.match(mapErrorCodeToMessage("agent_not_found"), /not be found|access/i);
+});

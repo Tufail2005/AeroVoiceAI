@@ -139,6 +139,9 @@ export interface SessionReadyEvent {
   audio_in_sample_rate?: number;
   audio_out_sample_rate?: number;
   interruption_enabled?: boolean;
+  agent_id?: string;
+  agent_name?: string;
+  voice_id?: string;
 }
 
 export interface TranscriptEvent {
@@ -305,6 +308,12 @@ export function parseServerEvent(raw: string): ServerEvent | null {
           typeof parsed.interruption_enabled === "boolean"
             ? parsed.interruption_enabled
             : undefined,
+        agent_id:
+          typeof parsed.agent_id === "string" ? parsed.agent_id : undefined,
+        agent_name:
+          typeof parsed.agent_name === "string" ? parsed.agent_name : undefined,
+        voice_id:
+          typeof parsed.voice_id === "string" ? parsed.voice_id : undefined,
       };
     case "transcript": {
       if (
@@ -503,6 +512,20 @@ export function mapErrorCodeToMessage(
       return "Connection was rejected because this browser origin is not allowed.";
     case "protocol_mismatch":
       return "The voice server uses an incompatible audio protocol. Please refresh the page.";
+    case "auth_required":
+    case "invalid_token":
+    case "token_expired":
+      return "Your session expired. Please sign in again to start a conversation.";
+    case "auth_timeout":
+      return "Authentication timed out. Please try connecting again.";
+    case "agent_not_found":
+      return "The selected agent could not be found or you do not have access.";
+    case "agent_inactive":
+      return "This agent is inactive. Activate it in Agents before starting a call.";
+    case "auth_unavailable":
+      return "Authentication is temporarily unavailable. Please try again shortly.";
+    case "database_unavailable":
+      return "The agent service is temporarily unavailable. Please try again shortly.";
     default:
       return fallbackMessage || "A voice connection error occurred. Please try again.";
   }

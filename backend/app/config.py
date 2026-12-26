@@ -78,6 +78,20 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-20b"
 
+    # Supabase Auth & PostgreSQL (Milestone 2)
+    supabase_url: str | None = None
+    supabase_publishable_key: SecretStr | None = None
+    supabase_jwt_secret: SecretStr | None = None
+    database_url: SecretStr | None = None
+    migration_database_url: SecretStr | None = None
+    db_pool_size: int = Field(default=2, ge=1, le=20)
+    db_max_overflow: int = Field(default=1, ge=0, le=20)
+    db_pool_timeout: float = Field(default=5.0, gt=0.0, le=60.0)
+    db_connect_timeout: float = Field(default=5.0, gt=0.0, le=30.0)
+    jwt_jwks_timeout_seconds: float = Field(default=5.0, gt=0.0, le=30.0)
+    jwt_jwks_cache_ttl_seconds: int = Field(default=300, ge=10, le=86400)
+    ws_auth_timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+
     # Voice configuration
     enable_interruption: bool = False
     enable_smart_turn: bool = False
@@ -92,12 +106,28 @@ class Settings(BaseSettings):
     max_session_duration_seconds: int = Field(default=180, ge=1, le=3600)
     max_ws_message_bytes: int = Field(default=64 * 1024, ge=64, le=1024 * 1024)
 
-    @field_validator("deepgram_api_key", "groq_api_key", mode="before")
+    @field_validator(
+        "deepgram_api_key",
+        "groq_api_key",
+        "supabase_url",
+        "supabase_publishable_key",
+        "supabase_jwt_secret",
+        "database_url",
+        "migration_database_url",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("supabase_url")
+    @classmethod
+    def _normalize_supabase_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip().rstrip("/")
 
     @field_validator("log_level", mode="before")
     @classmethod
@@ -136,6 +166,30 @@ class Settings(BaseSettings):
         except ValueError:
             return False
         return normalized in self.cors_origins
+
+    @property
+    def is_database_configured(self) -> bool:
+        return bool(self.database_url and self.database_url.get_secret_value().strip())
+
+    @property
+    def is_auth_configured(self) -> bool:
+        has_url = bool(self.supabase_url and self.supabase_url.strip())
+        has_secret = bool(
+            self.supabase_jwt_secret and self.supabase_jwt_secret.get_secret_value().strip()
+        )
+        return has_url or has_secret
+
+    @property
+    def supabase_issuer(self) -> str | None:
+        if not self.supabase_url:
+            return None
+        return f"{self.supabase_url}/auth/v1"
+
+    @property
+    def supabase_jwks_url(self) -> str | None:
+        if not self.supabase_url:
+            return None
+        return f"{self.supabase_url}/auth/v1/.well-known/jwks.json"
 
     def validate_provider_credentials(self) -> None:
         """Raise ValueError naming any missing required provider credentials."""

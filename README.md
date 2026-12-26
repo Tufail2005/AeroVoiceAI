@@ -2,7 +2,7 @@
 
 Real-time English voice assistant built with a Next.js frontend and a FastAPI + Pipecat streaming backend over WebSockets.
 
-> **Current status:** Milestone 1 is **complete locally** (English cloud voice pipeline, Silero VAD with shared stateless ONNX session, interruption handling, session lifecycle resilience, cold-start reliability, resource-constrained Docker benchmarking, and repository consolidation). Milestone 1.4 (multilingual support) is **deferred**. Actual Render deployment validation remains **pending**. Milestone 2 (Supabase Auth, organization isolation, RLS, and configurable agents) is the next development target. See [docs/roadmap.md](docs/roadmap.md).
+> **Current status:** Milestone 1 and Milestone 2 (Supabase Auth, single-owner organizations, RLS, configurable voice agents, authenticated `/ws`, and Auth/Agents/Playground UI) are **complete locally with live Supabase integration verified**. **Milestone 3** (document ingestion and hybrid RAG) is the next development target. Render deployment validation remains scheduled for **Milestone 7**. Milestone 1.4 (multilingual support) is **deferred**. See [docs/roadmap.md](docs/roadmap.md), [docs/database.md](docs/database.md), and [docs/supabase-setup.md](docs/supabase-setup.md).
 
 ## Implemented Features
 
@@ -11,15 +11,16 @@ Real-time English voice assistant built with a Next.js frontend and a FastAPI + 
 - **Turn handling & interruption:** Optional server-side Silero VAD (`ENABLE_VAD=true`) with a shared stateless ONNX `InferenceSession` and isolated per-session mutable VAD state; immediate browser playback cancellation on barge-in.
 - **Session lifecycle resilience:** Single-worker concurrency cap (`MAX_CONCURRENT_SESSIONS=1`), call duration cap (`MAX_SESSION_DURATION_SECONDS=180`), sanitized provider error mapping, bounded backpressure, origin validation, and idempotent cleanup.
 - **Cold-start reliability:** Separate WebSocket handshake (`60 s`) and `session_ready` (`30 s`) timeouts with distinct UI states (`Connecting to server…`, `Initializing voice engine…`).
+- **Multi-tenancy & agents (Milestone 2):** Supabase Auth (email/password JWT verification via JWKS with optional HS256 fallback), single-owner `organizations` and `agents` schema (Alembic + SQLAlchemy 2.x async), transaction-local RLS enforced via the least-privileged `aerovoice_runtime` role, authenticated REST CRUD (`/api/me`, `/api/voices`, `/api/organizations`, `/api/agents`), authenticated `/ws` loading immutable `AgentConfig` snapshots (DB session closed before streaming), optional static greetings via `TTSSpeakFrame`, and Auth/Agents/Playground UI.
 - **Privacy-safe logging:** Structured JSON logs scoped by `session_id` / `turn_id` without logging raw audio, transcripts (unless `ENABLE_DIAGNOSTIC_LOGS=true`), or secrets.
 
 ### Planned (Not Yet Implemented)
 
-- **Milestone 2:** Supabase Auth, organization isolation, RLS, and configurable agents.
-- **Milestone 3:** PDF/TXT ingestion, `gemini-embedding-2` vectors, hybrid retrieval, and cited RAG answers.
+- **Milestone 3 (Next):** PDF/TXT ingestion, `gemini-embedding-2` vectors, hybrid retrieval, and cited RAG answers.
 - **Milestone 4:** Backchannel discrimination, Smart Turn evaluation, and reversible interruption handling.
 - **Milestone 5:** Dental booking and real-estate listing tools.
-- **Milestone 6:** Agents, Playground, and Sessions dashboard UI.
+- **Milestone 6:** Sessions dashboard and end-to-end latency view.
+- **Milestone 7:** Render and Vercel deployment validation.
 - **Deferred:** Hindi / Hinglish multilingual support.
 
 ## Architecture
@@ -189,15 +190,20 @@ Tested in Docker under `--memory=512m --memory-swap=512m --cpus=0.1` (full repor
 
 ## Current Limitations
 
-- English-only pipeline; no user authentication, tenant isolation, RAG, or business tools yet.
+- English-only pipeline; no RAG, business tools, or session history dashboard yet.
 - Single Uvicorn worker, `MAX_CONCURRENT_SESSIONS=1`.
-- First cold-start `session_ready` under `0.1 vCPU` takes `~16 s` (warm reconnects take `12–100 ms`).
-- Not yet deployed or validated on Render Free.
+- First cold-start HTTP/voice startup latency under `0.1 vCPU` (`~35–37 s` cold HTTP `/health` and `~16–18 s` cold `session_ready` with VAD; warm reconnects are much faster).
+- VAD false interruptions (backchannel and noise optimization deferred to Milestone 4).
+- Physical audio quality requires human evaluation (automated checks use WAV fixtures and Playwright fake media streams).
+- Not yet deployed or validated on Render Free (scheduled for Milestone 7).
 - `pipecat-ai` is pinned to `1.19.0` because shared ONNX session reuse touches internal Silero fields guarded by regression tests.
 
 ## Documentation
 
 - [Roadmap](docs/roadmap.md)
 - [Architecture](docs/architecture.md)
+- [Database & RLS Design](docs/database.md)
+- [Supabase Setup Guide](docs/supabase-setup.md)
 - [Milestone 1.6 Benchmark Report](docs/benchmarks/milestone-1-6.md)
+- [Milestone 2 Verification Report](docs/benchmarks/milestone-2.md)
 - [Agent & Contributor Guidelines](AGENTS.md)

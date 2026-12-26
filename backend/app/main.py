@@ -8,11 +8,16 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.platform import router as platform_router
 from app.api.voice import router as voice_router
+from app.auth import JWTVerifier
 from app.config import Settings, get_settings
+from app.db.session import DatabaseManager
 from app.session_manager import SessionManager
 
 logger = logging.getLogger(__name__)
@@ -88,8 +93,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             max_sessions=cfg.max_concurrent_sessions,
             default_duration_seconds=cfg.max_session_duration_seconds,
         )
+        db = DatabaseManager(cfg)
+        jwt_verifier = JWTVerifier(cfg)
         application.state.settings = cfg
         application.state.session_manager = manager
+        application.state.db = db
+        application.state.jwt_verifier = jwt_verifier
         logger.info(
             "app_startup",
             extra={
@@ -99,17 +108,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "enable_interruption": cfg.enable_interruption,
                 "enable_vad": cfg.enable_vad,
                 "enable_smart_turn": cfg.enable_smart_turn,
+                "db_configured": db.is_configured,
+                "auth_configured": cfg.is_auth_configured,
             },
         )
         try:
             yield
         finally:
             await manager.shutdown()
+            await db.dispose()
             logger.info("app_shutdown")
 
     application = FastAPI(
         title="AeroVoiceAI Cloud Backend",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     application.add_middleware(
@@ -120,6 +132,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    @application.exception_handler(SQLAlchemyError)
+    async def _sqlalchemy_error_handler(
+        _request: Request, exc: SQLAlchemyError
+    ) -> JSONResponse:
+        logger.error("database_error", extra={"exception_type": type(exc).__name__})
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "detail": {
+                    "code": "database_unavailable",
+                    "message": "Database request failed. Please try again.",
+                }
+            },
+        )
+
+    application.include_router(platform_router)
     application.include_router(voice_router)
 
     @application.get("/health")
@@ -130,6 +158,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "active_sessions": manager.active_sessions,
             "max_sessions": manager.max_sessions,
         }
+
+    @application.get("/ready")
+    async def ready(request: Request) -> JSONResponse:
+        db: DatabaseManager = request.app.state.db
+        if not db.is_configured:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "not_ready", "database": "unconfigured"},
+            )
+        db_ok = await db.check_ready()
+        if not db_ok:
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={"status": "not_ready", "database": "unavailable"},
+            )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={"status": "ready", "database": "ok"},
+        )
 
     return application
 
