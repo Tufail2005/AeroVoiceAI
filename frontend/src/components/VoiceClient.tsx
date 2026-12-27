@@ -69,6 +69,8 @@ export default function VoiceClient({
     knowledgeByGeneration,
     toolsByGeneration,
     errorMessage,
+    lastSessionId,
+    historyStatus,
     elapsedSeconds,
     connect,
     disconnect,
@@ -368,7 +370,36 @@ export default function VoiceClient({
         >
           {showDiagnostics ? "Hide Diagnostics" : "Live Diagnostics"}
         </button>
-        {!isActive && transcripts.length > 0 && (
+        {!isActive && historyStatus === "pending" && (
+          <span
+            role="status"
+            className="px-3 py-2 rounded-xl border border-amber-500/40 bg-amber-950/30 text-xs font-medium text-amber-200"
+          >
+            Saving session…
+          </span>
+        )}
+        {!isActive && historyStatus === "saved" && lastSessionId && (
+          <Link
+            href={`/sessions/${lastSessionId}`}
+            className="px-3 py-2 rounded-xl border border-emerald-500/40 bg-emerald-950/30 hover:bg-emerald-900/40 text-xs font-medium text-emerald-300 transition-colors"
+          >
+            View Saved Session
+          </Link>
+        )}
+        {!isActive && historyStatus === "disabled" && (
+          <span className="px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 text-xs font-medium text-gray-400">
+            Session history disabled
+          </span>
+        )}
+        {!isActive && historyStatus === "failed" && (
+          <Link
+            href="/sessions"
+            className="px-3 py-2 rounded-xl border border-blue-500/40 bg-blue-950/30 hover:bg-blue-900/40 text-xs font-medium text-blue-300 transition-colors"
+          >
+            Open Session History
+          </Link>
+        )}
+        {!isActive && historyStatus === "none" && transcripts.length > 0 && (
           <Link
             href="/sessions"
             className="px-3 py-2 rounded-xl border border-blue-500/40 bg-blue-950/30 hover:bg-blue-900/40 text-xs font-medium text-blue-300 transition-colors"

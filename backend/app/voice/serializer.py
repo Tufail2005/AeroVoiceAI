@@ -37,32 +37,16 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketTransport,
 )
 
-PROTOCOL_VERSION = "1.3.2"
-AUDIO_FRAMING = "gen_id_u32_be_pcm16"
-AUDIO_HEADER_BYTES = 4
-AUDIO_IN_SAMPLE_RATE = 16000
-AUDIO_OUT_SAMPLE_RATE = 24000
-AUDIO_CHANNELS = 1
-DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024
-
-ALLOWED_SERVER_EVENTS = frozenset(
-    {
-        "session_ready",
-        "transcript",
-        "turn_started",
-        "turn_completed",
-        "playback_pause",
-        "playback_resume",
-        "interruption",
-        "knowledge_sources",
-        "tool_started",
-        "tool_completed",
-        "tool_failed",
-        "confirmation_required",
-        "confirmation_resolved",
-        "error",
-        "session_end",
-    }
+from app.voice.protocol import (
+    ALLOWED_SERVER_EVENTS,
+    AUDIO_CHANNELS,
+    AUDIO_FRAMING,
+    AUDIO_HEADER_BYTES,
+    AUDIO_IN_SAMPLE_RATE,
+    AUDIO_OUT_SAMPLE_RATE,
+    DEFAULT_MAX_MESSAGE_BYTES,
+    PROTOCOL_VERSION,
+    make_control_event,
 )
 
 
@@ -90,29 +74,6 @@ def unpack_audio_envelope(payload: bytes) -> tuple[int, bytes]:
     return generation_id, pcm
 
 
-def make_control_event(
-    event_type: str,
-    *,
-    session_id: str,
-    turn_id: int | None = None,
-    generation_id: int | None = None,
-    **fields: Any,
-) -> dict[str, Any]:
-    """Build a validated outbound JSON control event payload."""
-    if event_type not in ALLOWED_SERVER_EVENTS:
-        raise ValueError(f"Unsupported server event type: {event_type}")
-    payload: dict[str, Any] = {
-        "type": event_type,
-        "session_id": session_id,
-    }
-    if turn_id is not None:
-        payload["turn_id"] = turn_id
-    if generation_id is not None:
-        payload["generation_id"] = generation_id
-    payload.update(fields)
-    return payload
-
-
 class PCMWebSocketSerializer(FrameSerializer):
     """Serializes generation-tagged PCM16 audio and allowlisted JSON control events."""
 
@@ -121,6 +82,7 @@ class PCMWebSocketSerializer(FrameSerializer):
         *,
         session_id: str,
         max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+        max_inbound_audio_bytes_per_sec: int = 64_000,
         audio_in_sample_rate: int = AUDIO_IN_SAMPLE_RATE,
         audio_out_sample_rate: int = AUDIO_OUT_SAMPLE_RATE,
         on_error: Callable[[str, str], None] | None = None,
@@ -143,6 +105,9 @@ class PCMWebSocketSerializer(FrameSerializer):
         )
         self._session_id = session_id
         self._max_message_bytes = max_message_bytes
+        self._max_inbound_audio_bytes_per_sec = max(8_000, int(max_inbound_audio_bytes_per_sec))
+        self._audio_rate_window_start = time.monotonic()
+        self._audio_rate_bytes = 0
         self._audio_in_sample_rate = audio_in_sample_rate
         self._audio_out_sample_rate = audio_out_sample_rate
         self._on_error = on_error
@@ -208,6 +173,13 @@ class PCMWebSocketSerializer(FrameSerializer):
                 return []
             if len(data) % 2 != 0:
                 self._report_error("invalid_audio", "PCM16 payload must have an even byte length.")
+                return []
+            now = time.monotonic()
+            if (now - self._audio_rate_window_start) >= 1.0:
+                self._audio_rate_window_start = now
+                self._audio_rate_bytes = 0
+            self._audio_rate_bytes += len(data)
+            if self._audio_rate_bytes > self._max_inbound_audio_bytes_per_sec:
                 return []
             return [
                 InputAudioRawFrame(
@@ -554,6 +526,11 @@ class GenerationOwnedWebsocketTransport(FastAPIWebsocketTransport):
             input_name=input_name,
             output_name=output_name,
         )
+        # Defer WS close so voice.py sends session_end after releasing capacity.
+        async def _defer_ws_close() -> None:
+            return None
+
+        self._client.disconnect = _defer_ws_close  # type: ignore[method-assign]
         self._output = GenerationOwnedOutputTransport(
             self,
             self._client,

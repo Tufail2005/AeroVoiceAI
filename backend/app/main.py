@@ -27,7 +27,9 @@ from app.rag.embeddings import GeminiEmbeddingClient
 from app.rag.ingestion import DocumentIngestionCoordinator
 from app.rag.retrieval import HybridRetriever
 from app.rag.storage import SupabaseStorageClient
+from app.rate_limit import SlidingWindowLimiter
 from app.session_manager import SessionManager
+from app.voice.telemetry import TelemetryTaskTracker
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +157,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.state.embedder = embedder
         application.state.ingestion_coordinator = ingestion_coordinator
         application.state.retriever = retriever
+        telemetry_tracker = TelemetryTaskTracker(
+            max_concurrent=cfg.telemetry_max_pending_finalizations,
+        )
+        application.state.telemetry_tracker = telemetry_tracker
+        application.state.ws_rate_limiter = SlidingWindowLimiter(
+            max_events=cfg.rate_limit_ws_per_minute,
+            window_seconds=60.0,
+        )
+        application.state.auth_rate_limiter = SlidingWindowLimiter(
+            max_events=cfg.rate_limit_auth_per_minute,
+            window_seconds=60.0,
+        )
+        application.state.user_rate_limiter = SlidingWindowLimiter(
+            max_events=cfg.rate_limit_user_per_minute,
+            window_seconds=60.0,
+            max_keys=4096,
+        )
+        application.state.upload_rate_limiter = SlidingWindowLimiter(
+            max_events=cfg.rate_limit_uploads_per_hour,
+            window_seconds=3600.0,
+        )
+        application.state.daily_voice_limiter = SlidingWindowLimiter(
+            max_events=cfg.effective_daily_voice_limit,
+            window_seconds=86400.0,
+            max_keys=4096,
+        )
+        prod_issues = cfg.validate_production_config()
+        if prod_issues:
+            logger.warning(
+                "production_config_warnings",
+                extra={"count": len(prod_issues), "issues": prod_issues},
+            )
         logger.info(
             "app_startup",
             extra={
@@ -176,22 +210,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await ingestion_coordinator.shutdown()
             await manager.shutdown()
+            await telemetry_tracker.wait_all(
+                timeout_seconds=cfg.telemetry_write_timeout_seconds + 2.0,
+            )
             if gemini_http_client is not None:
                 await gemini_http_client.aclose()
             await db.dispose()
             logger.info("app_shutdown")
 
+    is_prod = cfg.app_env == "production"
     application = FastAPI(
         title="AeroVoiceAI Cloud Backend",
         version="0.2.0",
         lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origins,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["*"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "X-Request-ID"],
     )
 
     @application.exception_handler(SQLAlchemyError)

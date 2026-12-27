@@ -265,6 +265,7 @@ export interface SessionEndEvent {
   type: "session_end";
   session_id: string;
   reason: string;
+  history_status?: "pending" | "disabled" | "unavailable";
 }
 
 export type ServerEvent =
@@ -605,10 +606,18 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       if (typeof parsed.reason !== "string") {
         return null;
       }
+      const rawHistory = parsed.history_status;
+      const history_status =
+        rawHistory === "pending" ||
+        rawHistory === "disabled" ||
+        rawHistory === "unavailable"
+          ? rawHistory
+          : undefined;
       return {
         type: "session_end",
         session_id: parsed.session_id,
         reason: parsed.reason,
+        history_status,
       };
     }
     default:
@@ -782,6 +791,8 @@ export function mapErrorCodeToMessage(
       return "The server is restarting. Please reconnect shortly.";
     case "session_timeout":
       return "Your session reached the 3-minute limit. Start a new conversation to continue.";
+    case "idle_timeout":
+      return "Session ended due to inactivity. Start a new conversation to continue.";
     case "pipeline_error":
     case "internal_error":
       return "A voice processing error occurred. Please reconnect.";

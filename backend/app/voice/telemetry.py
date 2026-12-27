@@ -115,7 +115,7 @@ def map_end_reason_to_status(end_reason: str) -> str:
         return "completed"
     if normalized in ("client_disconnected", "disconnected"):
         return "disconnected"
-    if normalized in ("timeout", "session_timeout"):
+    if normalized in ("timeout", "session_timeout", "idle_timeout"):
         return "timed_out"
     if normalized in ("cancelled", "server_shutdown", "server_interrupted"):
         return "server_interrupted"
@@ -965,3 +965,80 @@ async def cleanup_expired_sessions(
                 delete(VoiceSession).where(VoiceSession.id.in_(subq.bindparams(cutoff=cutoff, lim=batch_limit)))
             )
             return int(res.rowcount or 0)
+
+
+class TelemetryTaskTracker:
+    """Tracks bounded background telemetry finalizations so none leak or race shutdown."""
+
+    def __init__(self, *, max_concurrent: int = 4) -> None:
+        self._semaphore = asyncio.Semaphore(max(1, max_concurrent))
+        self._tasks: set[asyncio.Task[None]] = set()
+        self.dropped_finalizations: int = 0
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._tasks)
+
+    def schedule(
+        self,
+        *,
+        session_id: str,
+        telemetry: SessionTelemetryCollector,
+        end_reason: str,
+        metrics: Any | None = None,
+        timeout_seconds: float = 12.0,
+    ) -> asyncio.Task[None] | None:
+        """Schedule bounded telemetry finalization without blocking ``session_end``."""
+        if not telemetry._active:
+            return None
+
+        async def _run() -> None:
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    async with self._semaphore:
+                        await telemetry.finalize(end_reason=end_reason, metrics=metrics)
+            except TimeoutError:
+                telemetry.stats.incomplete_sessions += 1
+                logger.warning(
+                    "telemetry_finalize_timeout",
+                    extra={"session_id": session_id, "timeout_seconds": timeout_seconds},
+                )
+            except asyncio.CancelledError:
+                # Best-effort preserve terminal snapshot if cancelled during hard shutdown.
+                telemetry.stats.incomplete_sessions += 1
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "telemetry_finalize_error",
+                    extra={"session_id": session_id, "exception_type": type(exc).__name__},
+                )
+
+        # Bound total queued tasks so a slow DB cannot exhaust RAM or pool capacity.
+        if len(self._tasks) >= 16:
+            self.dropped_finalizations += 1
+            logger.warning(
+                "telemetry_finalize_queue_full",
+                extra={"session_id": session_id, "pending_tasks": len(self._tasks)},
+            )
+            return None
+
+        task = asyncio.create_task(_run(), name=f"telemetry-finalize-{session_id}")
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def wait_all(self, *, timeout_seconds: float = 12.0) -> bool:
+        """Wait for all tracked telemetry finalization tasks up to ``timeout_seconds``."""
+        if not self._tasks:
+            return True
+        pending = list(self._tasks)
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                await asyncio.gather(*pending, return_exceptions=True)
+            return True
+        except TimeoutError:
+            for task in list(self._tasks):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return False

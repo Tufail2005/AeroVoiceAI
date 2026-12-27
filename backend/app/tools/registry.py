@@ -3,8 +3,6 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
-from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pydantic import BaseModel
 
 from app.tools.schemas import (
@@ -263,8 +261,11 @@ def validate_tool_selection(enabled_tools: list[str]) -> tuple[list[str], str | 
     return ordered, None
 
 
-def build_pipecat_tools_schema(enabled_tools: set[str]) -> ToolsSchema | None:
+def build_pipecat_tools_schema(enabled_tools: set[str]) -> Any:
     """Build a Pipecat ``ToolsSchema`` containing ONLY enabled LLM-callable tools."""
+    from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+
     schemas: list[FunctionSchema] = []
     for name, spec in TOOL_REGISTRY.items():
         if name not in enabled_tools or not spec.llm_callable:

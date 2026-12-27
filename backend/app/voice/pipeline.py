@@ -73,6 +73,7 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 
 from app.config import Settings
 from app.voice.agent_config import AgentConfig
+from app.voice.idle import IdleSessionTracker
 from app.voice.metrics import SessionMetrics
 from app.voice.serializer import (
     AUDIO_CHANNELS,
@@ -448,6 +449,7 @@ class _InboundEventProcessor(FrameProcessor):
         max_pause_ms: int = 750,
         min_speech_ms: int = 150,
         tool_executor: Any = None,
+        idle_tracker: IdleSessionTracker | None = None,
     ) -> None:
         super().__init__()
         self._session_id = session_id
@@ -460,6 +462,7 @@ class _InboundEventProcessor(FrameProcessor):
         self._max_pause_ms = max_pause_ms
         self._min_speech_ms = min_speech_ms
         self._tool_executor = tool_executor
+        self._idle_tracker = idle_tracker
 
     async def _emit_playback_pause(self, cand: Any, *, source: str) -> None:
         if cand.is_terminal or cand.pause_sent:
@@ -834,11 +837,17 @@ class _InboundEventProcessor(FrameProcessor):
         if self._enable_turnsense and isinstance(frame, VADUserStoppedSpeakingFrame):
             await self.notify_vad_stopped()
         elif self._enable_turnsense and isinstance(frame, VADUserStartedSpeakingFrame):
+            if self._idle_tracker is not None:
+                self._idle_tracker.record_user_activity()
             cand = self._turnsense.active_candidate
             if cand is not None and not cand.is_terminal:
                 cand.vad_stopped = False
+        elif isinstance(frame, VADUserStartedSpeakingFrame) and self._idle_tracker is not None:
+            self._idle_tracker.record_user_activity()
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, InterimTranscriptionFrame) and frame.text.strip():
+                if self._idle_tracker is not None:
+                    self._idle_tracker.record_user_activity()
                 await self._maybe_interrupt(frame.text, is_final=False)
                 turn_id = self._session_metrics.ensure_user_turn()
                 await self.push_frame(
@@ -854,6 +863,8 @@ class _InboundEventProcessor(FrameProcessor):
                     )
                 )
             elif isinstance(frame, TranscriptionFrame) and frame.text.strip():
+                if self._idle_tracker is not None:
+                    self._idle_tracker.record_user_activity()
                 await self._maybe_interrupt(frame.text, is_final=True)
                 turn_id = self._session_metrics.mark_final_transcript()
                 await self.push_frame(
@@ -887,6 +898,7 @@ class _PreLLMEventProcessor(FrameProcessor):
         has_ready_documents: bool = False,
         tool_executor: Any = None,
         enabled_tools: set[str] | None = None,
+        idle_tracker: IdleSessionTracker | None = None,
     ) -> None:
         super().__init__()
         self._session_id = session_id or session_metrics.session_id
@@ -899,6 +911,7 @@ class _PreLLMEventProcessor(FrameProcessor):
         self._has_ready_documents = has_ready_documents
         self._tool_executor = tool_executor
         self._enabled_tools = enabled_tools
+        self._idle_tracker = idle_tracker
         self._active_retrieval: tuple[int, int, float] | None = None
         self._retrieval_cancel_requested_at: float | None = None
 
@@ -983,10 +996,16 @@ class _PreLLMEventProcessor(FrameProcessor):
                             generation_id=rec.generation_id,
                             confirmation_id=pending.confirmation_id,
                         )
-                        result = await self._tool_executor.execute_confirmed_booking(
-                            turn_id=rec.turn_id,
-                            generation_id=rec.generation_id,
-                        )
+                        if self._idle_tracker is not None:
+                            self._idle_tracker.begin_hold("tool")
+                        try:
+                            result = await self._tool_executor.execute_confirmed_booking(
+                                turn_id=rec.turn_id,
+                                generation_id=rec.generation_id,
+                            )
+                        finally:
+                            if self._idle_tracker is not None:
+                                self._idle_tracker.end_hold("tool")
                         await self._speak_direct(
                             turn_id=rec.turn_id,
                             generation_id=rec.generation_id,
@@ -1085,6 +1104,8 @@ class _PreLLMEventProcessor(FrameProcessor):
                         generation_id=rec.generation_id,
                     )
                     expanded_query = expand_followup_query(user_text, messages)
+                    if self._idle_tracker is not None:
+                        self._idle_tracker.begin_hold("rag")
                     try:
                         rag_result = await self._retriever.retrieve(
                             user_id=self._user_id,
@@ -1109,6 +1130,8 @@ class _PreLLMEventProcessor(FrameProcessor):
                         )
                         rag_result = None
                     finally:
+                        if self._idle_tracker is not None:
+                            self._idle_tracker.end_hold("rag")
                         finished_at = time.perf_counter()
                         cancel_req_at = self._retrieval_cancel_requested_at
                         self._active_retrieval = None
@@ -1211,6 +1234,7 @@ class _OutboundEventProcessor(FrameProcessor):
         on_turn_completed: Callable[[], None] | None = None,
         turnsense_state: TurnSenseSessionState | None = None,
         tool_executor: Any = None,
+        idle_tracker: IdleSessionTracker | None = None,
     ) -> None:
         super().__init__()
         self._session_id = session_id
@@ -1219,6 +1243,7 @@ class _OutboundEventProcessor(FrameProcessor):
         self._on_turn_completed = on_turn_completed
         self._turnsense = turnsense_state
         self._tool_executor = tool_executor
+        self._idle_tracker = idle_tracker
         self._active_gen_id: int | None = None
         self._active_turn_id: int | None = None
         self._assistant_buffer: list[str] = []
@@ -1244,6 +1269,8 @@ class _OutboundEventProcessor(FrameProcessor):
             self._assistant_buffer.clear()
             self._active_gen_id = None
             self._active_turn_id = None
+            if self._idle_tracker is not None:
+                self._idle_tracker.clear_hold("llm")
             await self.push_frame(frame, direction)
             return
 
@@ -1259,6 +1286,8 @@ class _OutboundEventProcessor(FrameProcessor):
                 turn_id, gen_id = self._current_ids(frame)
                 if self._session_metrics.is_generation_terminal_or_stale(gen_id):
                     return
+                if self._idle_tracker is not None:
+                    self._idle_tracker.begin_hold("llm")
                 self._active_turn_id = turn_id
                 self._active_gen_id = gen_id
                 self._session_metrics.mark_llm_request_started(gen_id)
@@ -1291,6 +1320,8 @@ class _OutboundEventProcessor(FrameProcessor):
                     )
                 )
             elif isinstance(frame, LLMFullResponseEndFrame):
+                if self._idle_tracker is not None:
+                    self._idle_tracker.clear_hold("llm")
                 turn_id, gen_id = self._current_ids(frame)
                 rec = self._session_metrics.get_generation(gen_id)
                 full_text = "".join(self._assistant_buffer).strip()
@@ -1384,11 +1415,13 @@ class _PostTTSEventProcessor(FrameProcessor):
         session_id: str,
         session_metrics: SessionMetrics,
         tts_processor_name: str | None = None,
+        idle_tracker: IdleSessionTracker | None = None,
     ) -> None:
         super().__init__()
         self._session_id = session_id
         self._session_metrics = session_metrics
         self._tts_processor_name = tts_processor_name
+        self._idle_tracker = idle_tracker
         self._saw_interruption_fence = False
 
     def _resolve_gen_id(self, frame: Frame) -> int | None:
@@ -1401,6 +1434,8 @@ class _PostTTSEventProcessor(FrameProcessor):
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
         if isinstance(frame, InterruptionFrame):
+            if self._idle_tracker is not None:
+                self._idle_tracker.clear_hold("tts")
             cleared = self._session_metrics.clear_stale_tombstones_on_fence()
             self._saw_interruption_fence = True
             self._session_metrics.log_event(
@@ -1412,6 +1447,8 @@ class _PostTTSEventProcessor(FrameProcessor):
 
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, TTSStartedFrame):
+                if self._idle_tracker is not None:
+                    self._idle_tracker.begin_hold("tts")
                 ctx_id = getattr(frame, "context_id", None)
                 meta_gen = (
                     frame.metadata.get("generation_id")
@@ -1480,6 +1517,8 @@ class _PostTTSEventProcessor(FrameProcessor):
                 )
                 _tag_frame(frame, turn_id=rec.turn_id, generation_id=gen_id)
             elif isinstance(frame, TTSStoppedFrame):
+                if self._idle_tracker is not None:
+                    self._idle_tracker.clear_hold("tts")
                 gen_id = self._resolve_gen_id(frame)
                 rec = self._session_metrics.get_generation(gen_id) if gen_id is not None else None
                 # TTS synthesis finished; do NOT mark browser playback completed here.
@@ -1791,6 +1830,7 @@ def build_voice_pipeline(
     has_ready_documents: bool = False,
     tool_executor: Any = None,
     enabled_tools: set[str] | None = None,
+    idle_tracker: IdleSessionTracker | None = None,
 ) -> VoicePipelineBundle:
     """Build an isolated single-session Pipecat pipeline.
 
@@ -1971,6 +2011,7 @@ def build_voice_pipeline(
         max_pause_ms=settings.turnsense_max_pause_ms,
         min_speech_ms=settings.turnsense_min_speech_ms,
         tool_executor=tool_executor,
+        idle_tracker=idle_tracker,
     )
     pre_llm_tap = _PreLLMEventProcessor(
         session_id=session_id,
@@ -1983,6 +2024,7 @@ def build_voice_pipeline(
         has_ready_documents=has_ready_documents,
         tool_executor=tool_executor,
         enabled_tools=active_tools,
+        idle_tracker=idle_tracker,
     )
     outbound_tap = _OutboundEventProcessor(
         session_id=session_id,
@@ -1990,11 +2032,13 @@ def build_voice_pipeline(
         context=context,
         turnsense_state=turnsense_state,
         tool_executor=tool_executor,
+        idle_tracker=idle_tracker,
     )
     post_tts_tap = _PostTTSEventProcessor(
         session_id=session_id,
         session_metrics=session_metrics,
         tts_processor_name=getattr(tts, "name", None),
+        idle_tracker=idle_tracker,
     )
 
     pipeline = Pipeline(
@@ -2053,13 +2097,19 @@ def build_voice_pipeline(
                     cur = session_metrics.current_turn
                     t_id = cur.turn_id if cur is not None else session_metrics.ensure_user_turn()
                     g_id = cur.generation_id if cur is not None else 0
-                    result = await tool_executor.execute_llm_tool(
-                        tool_name=bound_name,
-                        tool_call_id=params.tool_call_id,
-                        raw_arguments=params.arguments,
-                        turn_id=t_id,
-                        generation_id=g_id,
-                    )
+                    if idle_tracker is not None:
+                        idle_tracker.begin_hold("tool")
+                    try:
+                        result = await tool_executor.execute_llm_tool(
+                            tool_name=bound_name,
+                            tool_call_id=params.tool_call_id,
+                            raw_arguments=params.arguments,
+                            turn_id=t_id,
+                            generation_id=g_id,
+                        )
+                    finally:
+                        if idle_tracker is not None:
+                            idle_tracker.end_hold("tool")
                     await params.result_callback(
                         result,
                         properties=FunctionCallResultProperties(run_llm=True),
@@ -2076,6 +2126,8 @@ def build_voice_pipeline(
 
     @user_aggregator.event_handler("on_user_turn_started")
     async def _on_user_turn_started(_agg: Any, strategy: Any) -> None:
+        if idle_tracker is not None:
+            idle_tracker.record_user_activity()
         turn_id = session_metrics.ensure_user_turn()
         if isinstance(strategy, VADUserTurnStartStrategy):
             session_metrics.log_event("vad_speech_started", turn_id=turn_id)

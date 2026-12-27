@@ -1,0 +1,111 @@
+# Render Blueprint for AeroVoiceAI Cloud Backend (Free Docker Web Service)
+# Region `frankfurt` is the closest Render region to Supabase `eu-west-1` (Ireland).
+# Supply secret values only in the Render Dashboard (sync: false).
+# Do NOT add MIGRATION_DATABASE_URL or database administrator credentials here.
+services:
+  - type: web
+    name: aerovoice-backend
+    runtime: docker
+    plan: free
+    region: frankfurt
+    branch: feature/cloud-platform
+    autoDeployTrigger: off
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: PORT
+        value: "10000"
+      - key: LOG_LEVEL
+        value: INFO
+      - key: ENABLE_DIAGNOSTIC_LOGS
+        value: "false"
+      - key: FRONTEND_URL
+        sync: false
+      - key: DEEPGRAM_API_KEY
+        sync: false
+      - key: DEEPGRAM_STT_MODEL
+        value: nova-3
+      - key: DEEPGRAM_LANGUAGE
+        value: en
+      - key: DEEPGRAM_TTS_EN_MODEL
+        value: aura-asteria-en
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-20b
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-2
+      - key: GEMINI_EMBEDDING_DIMENSIONS
+        value: "768"
+      - key: GEMINI_DOCUMENT_MODEL
+        value: gemini-3.5-flash-lite
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: SUPABASE_SECRET_KEY
+        sync: false
+      - key: SUPABASE_STORAGE_BUCKET
+        value: agent-knowledge
+      - key: DATABASE_URL
+        sync: false
+      - key: DB_POOL_SIZE
+        value: "2"
+      - key: DB_MAX_OVERFLOW
+        value: "1"
+      - key: DB_POOL_TIMEOUT
+        value: "5"
+      - key: DB_CONNECT_TIMEOUT
+        value: "5"
+      - key: ENABLE_VAD
+        value: "true"
+      - key: ENABLE_INTERRUPTION
+        value: "true"
+      - key: ENABLE_TURNSENSE
+        value: "true"
+      - key: ENABLE_SMART_TURN
+        value: "false"
+      - key: VAD_CONFIDENCE
+        value: "0.65"
+      - key: VAD_START_SECS
+        value: "0.15"
+      - key: VAD_STOP_SECS
+        value: "0.60"
+      - key: VAD_MIN_VOLUME
+        value: "0.60"
+      - key: TURNSENSE_CANDIDATE_TIMEOUT_MS
+        value: "350"
+      - key: TURNSENSE_PAUSE_DELAY_MS
+        value: "300"
+      - key: TURNSENSE_MAX_PAUSE_MS
+        value: "750"
+      - key: TURNSENSE_MIN_SPEECH_MS
+        value: "150"
+      - key: ENABLE_SESSION_HISTORY
+        value: "true"
+      - key: ENABLE_TRANSCRIPT_STORAGE
+        value: "false"
+      - key: SESSION_HISTORY_RETENTION_DAYS
+        value: "30"
+      - key: TELEMETRY_WRITE_TIMEOUT_SECONDS
+        value: "10.0"
+      - key: ENABLE_DEMO_SEED
+        value: "false"
+      - key: MAX_CONCURRENT_SESSIONS
+        value: "1"
+      - key: MAX_SESSION_DURATION_SECONDS
+        value: "180"
+      - key: PUBLIC_DEMO_MODE
+        value: "true"
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: IDLE_SESSION_TIMEOUT_SECONDS
+        value: "45"
+      - key: DAILY_VOICE_SESSIONS_PER_USER
+        value: "20"

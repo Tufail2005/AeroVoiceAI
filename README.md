@@ -2,7 +2,7 @@
 
 Real-time English voice assistant built with a Next.js frontend and a FastAPI + Pipecat streaming backend over WebSockets.
 
-> **Current status:** Milestones 1–6 are **complete locally** on `feature/cloud-platform`. **Milestone 6 (Session history, telemetry, analytics & dashboard)** — `0004_session_history` migration + RLS (`aerovoice_runtime`), non-blocking `SessionTelemetryCollector`, single-TX `/ws` bootstrap (`-46%` warm `session_ready`: `3.17–3.49 s`), `/api/sessions` & `/api/analytics` APIs, responsive sidebar/drawer dashboard (`/dashboard`, `/sessions`, `/sessions/[id]`, `/analytics`), Playground live diagnostics, live Supabase RLS test, and constrained `512 MiB` / `0.1 vCPU` Docker verification (`222.1 MiB` peak, `oom=0`) — is complete locally. See [docs/observability.md](docs/observability.md) and [docs/benchmarks/milestone-6.md](docs/benchmarks/milestone-6.md). **Milestone 7** (Deployment and release validation) is the next target. Milestone 1.4 (multilingual support) is **deferred**.
+> **Current status:** Milestones 1–6 and **Milestone 7.1 (Production Readiness)** are **complete locally** on `feature/cloud-platform` (not yet deployed). See [docs/deployment.md](docs/deployment.md), [docs/production-checklist.md](docs/production-checklist.md), [docs/observability.md](docs/observability.md), and [docs/benchmarks/milestone-7-1.md](docs/benchmarks/milestone-7-1.md). Milestone 1.4 (multilingual support) is **deferred**.
 
 ## Implemented Features
 

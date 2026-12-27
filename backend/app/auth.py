@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.db.session import DatabaseManager, set_transaction_identity
+from app.rate_limit import SlidingWindowLimiter, client_ip_key
 
 logger = logging.getLogger(__name__)
 
@@ -222,17 +223,73 @@ class JWTVerifier:
 
 
 async def get_current_user(request: Request) -> AuthenticatedUser:
-    """FastAPI dependency returning the verified Supabase user for this request."""
+    """FastAPI dependency returning the verified Supabase user for this request.
+
+    - Unauthenticated / invalid-token failures are charged to the per-IP
+      ``auth_rate_limiter`` (prevents brute-force/DoS without penalizing legitimate
+      authenticated users who share a NAT or reverse proxy peer IP).
+    - Verified users are rate-limited individually by ``user_rate_limiter`` keyed
+      by verified ``user_id`` so normal dashboard navigation and history polling
+      never collide across users.
+    """
+    settings: Settings | None = getattr(request.app.state, "settings", None)
+    trust_proxy = bool(getattr(settings, "trust_proxy_headers", False))
+    ip_key = client_ip_key(
+        request.client,
+        headers=request.headers,
+        trust_proxy_headers=trust_proxy,
+    )
+    auth_limiter: SlidingWindowLimiter | None = getattr(
+        request.app.state, "auth_rate_limiter", None
+    )
+    if auth_limiter is not None:
+        allowed, retry_after = auth_limiter.check(ip_key)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "rate_limited",
+                    "message": "Too many authentication requests. Please try again shortly.",
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
     verifier: JWTVerifier = request.app.state.jwt_verifier
     try:
         token = extract_bearer_token(request.headers.get("authorization"))
-        return await verifier.verify_token(token)
+        user = await verifier.verify_token(token)
     except AuthError as exc:
+        if auth_limiter is not None:
+            allowed, retry_after = auth_limiter.allow(ip_key)
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={
+                        "code": "rate_limited",
+                        "message": "Too many authentication requests. Please try again shortly.",
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                ) from None
         raise HTTPException(
             status_code=exc.status_code,
             detail={"code": exc.code, "message": exc.message},
             headers={"WWW-Authenticate": "Bearer"} if exc.status_code == 401 else None,
         ) from None
+
+    user_limiter: SlidingWindowLimiter | None = getattr(
+        request.app.state, "user_rate_limiter", None
+    )
+    if user_limiter is not None:
+        allowed, retry_after = user_limiter.allow(f"user:{user.user_id}")
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "rate_limited",
+                    "message": "Too many requests. Please slow down and try again shortly.",
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+    return user
 
 
 async def get_tenant_db(

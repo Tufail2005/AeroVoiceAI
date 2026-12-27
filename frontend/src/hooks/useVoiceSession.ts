@@ -29,6 +29,13 @@ export interface VoiceSessionOptions {
   agentId?: string | null;
 }
 
+export type HistoryPersistenceStatus =
+  | "none"
+  | "disabled"
+  | "pending"
+  | "saved"
+  | "failed";
+
 export interface VoiceSessionState {
   connectionState: ConnectionState;
   isMuted: boolean;
@@ -40,6 +47,8 @@ export interface VoiceSessionState {
   toolsByGeneration: Record<number, ToolExecutionEvent[]>;
   errorMessage: string | null;
   sessionId: string | null;
+  lastSessionId: string | null;
+  historyStatus: HistoryPersistenceStatus;
   elapsedSeconds: number;
   connect: () => Promise<void>;
   disconnect: () => void;
@@ -47,6 +56,16 @@ export interface VoiceSessionState {
 }
 
 const DEFAULT_BACKEND_URL = "http://localhost:8000";
+const HISTORY_POLL_DELAYS_MS = [800, 1500, 2500, 4000, 6000];
+
+function resolveBackendHttpUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_BACKEND_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, "");
+  if (process.env.NODE_ENV === "production") {
+    throw new Error("NEXT_PUBLIC_BACKEND_URL is not configured for production.");
+  }
+  return DEFAULT_BACKEND_URL;
+}
 
 function getAudioContextConstructor(): typeof AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -84,7 +103,15 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
   >({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [lastSessionId, setLastSessionId] = useState<string | null>(null);
+  const [historyStatus, setHistoryStatus] =
+    useState<HistoryPersistenceStatus>("none");
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const historyPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+  const historyPollAbortRef = useRef<AbortController | null>(null);
+  const historyPollTokenRef = useRef(0);
 
   // Refs hold live session state so audio/WebSocket callbacks never read stale closures.
   const connectionStateRef = useRef<ConnectionState>("idle");
@@ -162,6 +189,92 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     connectionStateRef.current = next;
     setConnectionState(next);
   }, []);
+
+  const cancelHistoryPolling = useCallback(() => {
+    historyPollTokenRef.current += 1;
+    if (historyPollTimerRef.current !== null) {
+      clearTimeout(historyPollTimerRef.current);
+      historyPollTimerRef.current = null;
+    }
+    if (historyPollAbortRef.current) {
+      historyPollAbortRef.current.abort();
+      historyPollAbortRef.current = null;
+    }
+  }, []);
+
+  const startHistoryPolling = useCallback(
+    (targetSessionId: string) => {
+      cancelHistoryPolling();
+      const token = accessTokenRef.current;
+      if (!targetSessionId || !token) {
+        setHistoryStatus("failed");
+        return;
+      }
+      let baseUrl: string;
+      try {
+        baseUrl = resolveBackendHttpUrl();
+      } catch {
+        setHistoryStatus("failed");
+        return;
+      }
+      const pollToken = historyPollTokenRef.current;
+      setLastSessionId(targetSessionId);
+      setHistoryStatus("pending");
+
+      const attemptPoll = (attempt: number) => {
+        if (historyPollTokenRef.current !== pollToken) return;
+        const delay = HISTORY_POLL_DELAYS_MS[attempt];
+        if (delay === undefined) {
+          setHistoryStatus("failed");
+          return;
+        }
+        historyPollTimerRef.current = setTimeout(async () => {
+          if (historyPollTokenRef.current !== pollToken) return;
+          const currentToken = accessTokenRef.current;
+          if (!currentToken) {
+            setHistoryStatus("none");
+            return;
+          }
+          const controller = new AbortController();
+          historyPollAbortRef.current = controller;
+          try {
+            const resp = await fetch(
+              `${baseUrl}/api/sessions/${encodeURIComponent(targetSessionId)}`,
+              {
+                headers: { Authorization: `Bearer ${currentToken}` },
+                signal: controller.signal,
+              },
+            );
+            if (historyPollTokenRef.current !== pollToken) return;
+            if (resp.status === 401 || resp.status === 403) {
+              setHistoryStatus("failed");
+              return;
+            }
+            if (resp.ok) {
+              const data = (await resp.json()) as {
+                session?: { is_terminal?: boolean };
+              };
+              if (data.session?.is_terminal) {
+                setHistoryStatus("saved");
+                return;
+              }
+            }
+            attemptPoll(attempt + 1);
+          } catch {
+            if (historyPollTokenRef.current !== pollToken) return;
+            attemptPoll(attempt + 1);
+          } finally {
+            if (historyPollAbortRef.current === controller) {
+              historyPollAbortRef.current = null;
+            }
+          }
+        }, delay);
+      };
+
+      attemptPoll(0);
+    },
+    [cancelHistoryPolling],
+  );
 
   const clearTimers = useCallback(() => {
     lifecycleRef.current?.clearTimers();
@@ -369,9 +482,10 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
 
     let wsUrl: string;
     try {
-      const rawBackendUrl =
-        process.env.NEXT_PUBLIC_BACKEND_URL || DEFAULT_BACKEND_URL;
-      wsUrl = normalizeWebSocketUrl(rawBackendUrl, window.location.protocol);
+      wsUrl = normalizeWebSocketUrl(
+        resolveBackendHttpUrl(),
+        window.location.protocol,
+      );
     } catch (err) {
       setErrorMessage(
         err instanceof Error
@@ -415,6 +529,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
       congestionEvents: 0,
     };
 
+    cancelHistoryPolling();
     setErrorMessage(null);
     setTranscripts([]);
     setKnowledgeByGeneration({});
@@ -423,6 +538,8 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     setIsProcessing(false);
     setIsSpeaking(false);
     setSessionId(null);
+    setLastSessionId(null);
+    setHistoryStatus("none");
     devLog("connect_clicked", { wsUrl });
 
     let stream: MediaStream;
@@ -924,12 +1041,35 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           break;
         }
         case "session_end": {
-          devLog("session_end", { reason: parsed.reason });
+          devLog("session_end", {
+            reason: parsed.reason,
+            historyStatus: parsed.history_status ?? null,
+          });
+          const endedSessionId =
+            parsed.session_id || activeSessionIdRef.current || null;
+          if (endedSessionId) {
+            setLastSessionId(endedSessionId);
+          }
+          if (parsed.history_status === "disabled") {
+            cancelHistoryPolling();
+            setHistoryStatus("disabled");
+          } else if (parsed.history_status === "unavailable") {
+            cancelHistoryPolling();
+            setHistoryStatus("failed");
+          } else if (endedSessionId && parsed.history_status === "pending") {
+            startHistoryPolling(endedSessionId);
+          }
           if (parsed.reason === "timeout") {
             receivedTerminalError = true;
             releaseResources({
               nextState: "error",
               error: mapErrorCodeToMessage("session_timeout"),
+            });
+          } else if (parsed.reason === "idle_timeout") {
+            receivedTerminalError = true;
+            releaseResources({
+              nextState: "error",
+              error: mapErrorCodeToMessage("idle_timeout"),
             });
           } else if (!receivedTerminalError) {
             releaseResources({ nextState: "idle" });
@@ -964,7 +1104,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
         releaseResources({ nextState: "error", error: message });
       }
     };
-  }, [releaseResources, setStateSafe]);
+  }, [cancelHistoryPolling, releaseResources, setStateSafe, startHistoryPolling]);
 
   // Terminate active session immediately on sign-out or when switching agents.
   const prevAgentIdRef = useRef<string | null>(agentId);
@@ -976,6 +1116,10 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
       setToolsByGeneration({});
       setTranscripts([]);
     }
+    if (agentChanged || !accessToken) {
+      cancelHistoryPolling();
+      setHistoryStatus("none");
+    }
     const state = connectionStateRef.current;
     if (
       (agentChanged || !accessToken) &&
@@ -984,19 +1128,21 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     ) {
       releaseResources({ nextState: "idle" });
     }
-  }, [agentId, accessToken, releaseResources]);
+  }, [agentId, accessToken, cancelHistoryPolling, releaseResources]);
 
   // Clean up on unmount and page navigation.
   useEffect(() => {
     const handlePageHide = () => {
+      cancelHistoryPolling();
       releaseResources({ nextState: "idle" });
     };
     window.addEventListener("pagehide", handlePageHide);
     return () => {
       window.removeEventListener("pagehide", handlePageHide);
+      cancelHistoryPolling();
       releaseResources();
     };
-  }, [releaseResources]);
+  }, [cancelHistoryPolling, releaseResources]);
 
   const isListening = connectionState === "ready" && !isMuted;
 
@@ -1011,6 +1157,8 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     toolsByGeneration,
     errorMessage,
     sessionId,
+    lastSessionId,
+    historyStatus,
     elapsedSeconds,
     connect,
     disconnect,

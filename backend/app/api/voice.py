@@ -38,15 +38,17 @@ from app.db.session import (
     set_transaction_identity,
     set_transaction_identity_and_agent,
 )
+from app.rate_limit import SlidingWindowLimiter, client_ip_key
 from app.session_manager import (
     SessionLimitError,
     SessionManager,
     SessionShuttingDownError,
 )
 from app.voice.agent_config import AgentConfig
+from app.voice.idle import IdleSessionTracker
 from app.voice.metrics import SessionMetrics
-from app.voice.telemetry import SessionTelemetryCollector
-from app.voice.serializer import (
+from app.voice.telemetry import SessionTelemetryCollector, TelemetryTaskTracker
+from app.voice.protocol import (
     AUDIO_FRAMING,
     AUDIO_IN_SAMPLE_RATE,
     AUDIO_OUT_SAMPLE_RATE,
@@ -622,7 +624,11 @@ async def voice_websocket(websocket: WebSocket) -> None:
         return
 
     # Require secure transport outside local development/test.
-    scheme = websocket.headers.get("x-forwarded-proto") or websocket.url.scheme
+    # Only trust X-Forwarded-Proto when deployed behind a configured reverse proxy.
+    if settings.trust_proxy_headers:
+        scheme = websocket.headers.get("x-forwarded-proto") or websocket.url.scheme
+    else:
+        scheme = websocket.url.scheme
     if settings.app_env in ("staging", "production") and scheme.lower() not in ("wss", "https"):
         logger.warning("ws_insecure_transport_rejected", extra={"scheme": scheme})
         await websocket.close(code=WS_POLICY_VIOLATION, reason="TLS required")
@@ -631,6 +637,19 @@ async def voice_websocket(websocket: WebSocket) -> None:
     if _pending_auth_semaphore.locked():
         await websocket.close(code=WS_TRY_AGAIN_LATER, reason="Server busy")
         return
+
+    ws_limiter: SlidingWindowLimiter | None = getattr(websocket.app.state, "ws_rate_limiter", None)
+    if ws_limiter is not None:
+        ws_ip = client_ip_key(
+            websocket.client,
+            headers=websocket.headers,
+            trust_proxy_headers=settings.trust_proxy_headers,
+        )
+        allowed, _retry_after = ws_limiter.allow(ws_ip)
+        if not allowed:
+            logger.warning("ws_rate_limited")
+            await websocket.close(code=WS_TRY_AGAIN_LATER, reason="Rate limited")
+            return
 
     await websocket.accept()
     ws_accepted_at = time.perf_counter()
@@ -644,6 +663,27 @@ async def voice_websocket(websocket: WebSocket) -> None:
     if auth_result is None:
         return
     user, agent_config, bootstrapped_has_docs, bootstrapped_tools, init_timings = auth_result
+
+    daily_limiter: SlidingWindowLimiter | None = getattr(
+        websocket.app.state, "daily_voice_limiter", None
+    )
+    if daily_limiter is not None and settings.effective_daily_voice_limit > 0:
+        # Check without consuming so rejected busy/unavailable/failed starts never burn quota.
+        allowed, retry_after = daily_limiter.check(f"user:{user.user_id}")
+        if not allowed:
+            await _send_json_safe(
+                websocket,
+                make_control_event(
+                    "error",
+                    session_id="",
+                    code="daily_quota_exceeded",
+                    message="Daily voice session limit reached. Please try again later.",
+                    retryable=True,
+                    retry_after_seconds=retry_after,
+                ),
+            )
+            await _close_ws_safe(websocket, code=WS_TRY_AGAIN_LATER, reason="Daily limit reached")
+            return
 
     try:
         settings.validate_provider_credentials()
@@ -734,6 +774,7 @@ async def voice_websocket(websocket: WebSocket) -> None:
             greeting_sent = False
             background_tasks: set[asyncio.Task[Any]] = set()
             error_event_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
+            idle_tracker = IdleSessionTracker(settings.idle_session_timeout_seconds)
 
             def _on_serializer_error(code: str, message: str) -> None:
                 event = make_control_event(
@@ -786,6 +827,8 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     "on_serializer_error": _on_serializer_error,
                     "on_end_session": _on_end_session,
                 }
+                if pipeline_factory is _build_default_pipeline:
+                    pipeline_kwargs["idle_tracker"] = idle_tracker
                 retriever = getattr(websocket.app.state, "retriever", None)
                 if retriever is not None and pipeline_factory is _build_default_pipeline:
                     pipeline_kwargs["retriever"] = retriever
@@ -835,6 +878,24 @@ async def voice_websocket(websocket: WebSocket) -> None:
                         )
                 bundle = pipeline_factory(**pipeline_kwargs)
                 pipeline_build_ms = metrics.mark_pipeline_built()
+                # Charge daily voice quota only after admission and pipeline initialization succeed.
+                if daily_limiter is not None and settings.effective_daily_voice_limit > 0:
+                    allowed, retry_after = daily_limiter.allow(f"user:{user.user_id}")
+                    if not allowed:
+                        await _send_json_safe(
+                            websocket,
+                            make_control_event(
+                                "error",
+                                session_id=session_id,
+                                code="daily_quota_exceeded",
+                                message="Daily voice session limit reached. Please try again later.",
+                                retryable=True,
+                                retry_after_seconds=retry_after,
+                            ),
+                        )
+                        end_reason = "daily_quota_exceeded"
+                        close_code = WS_TRY_AGAIN_LATER
+                        return
                 err_task = asyncio.create_task(_drain_errors())
                 background_tasks.add(err_task)
 
@@ -881,8 +942,47 @@ async def voice_websocket(websocket: WebSocket) -> None:
 
                     await queue_greeting_speech(bundle, agent_config.greeting_message)
 
-                async with asyncio.timeout(settings.max_session_duration_seconds):
-                    await bundle.runner.run(bundle.task)
+                async def _watch_idle() -> None:
+                    nonlocal end_reason, end_requested
+                    await idle_tracker.wait_until_idle()
+                    if end_requested:
+                        return
+                    end_requested = True
+                    end_reason = "idle_timeout"
+                    metrics.log_event(
+                        "session_idle_timeout",
+                        idle_timeout_seconds=settings.idle_session_timeout_seconds,
+                    )
+                    metrics.log_event("session_failure_reason", reason="idle_timeout")
+                    await _send_json_safe(
+                        websocket,
+                        make_control_event(
+                            "error",
+                            session_id=session_id,
+                            code="idle_timeout",
+                            message="Session ended due to inactivity. You can reconnect anytime.",
+                            retryable=True,
+                        ),
+                    )
+                    if bundle is not None:
+                        await bundle.task.cancel()
+
+                idle_task: asyncio.Task[None] | None = None
+                if idle_tracker.enabled:
+                    idle_task = asyncio.create_task(_watch_idle(), name=f"idle-{session_id}")
+                    background_tasks.add(idle_task)
+                    idle_task.add_done_callback(background_tasks.discard)
+
+                # Reset idle timer right before entering the active run loop so
+                # initialization latency never eats into the user's idle window.
+                idle_tracker.record_user_activity()
+                try:
+                    async with asyncio.timeout(settings.max_session_duration_seconds):
+                        await bundle.runner.run(bundle.task)
+                finally:
+                    if idle_task is not None and not idle_task.done():
+                        idle_task.cancel()
+                        await asyncio.gather(idle_task, return_exceptions=True)
             except WebSocketDisconnect:
                 end_reason = "client_disconnected"
             except TimeoutError:
@@ -943,20 +1043,31 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     pipeline_shutdown_duration_ms=pipeline_ms,
                     provider_cleanup_duration_ms=provider_ms,
                 )
-                # Release capacity only after cleanup completes, but before notifying
-                # the client with session_end so immediate reconnects never see server_busy.
+                # Release capacity after cleanup completes and before sending session_end
+                # so immediate reconnects never see server_busy.
                 await manager.release(session_id)
+
+                # Schedule bounded telemetry persistence independently so slow DB writes
+                # never block session_end or client disconnect.
+                history_status = "disabled"
                 if telemetry is not None:
-                    try:
-                        await asyncio.wait_for(
-                            telemetry.finalize(end_reason=end_reason, metrics=metrics),
-                            timeout=settings.telemetry_write_timeout_seconds + 2.0,
+                    history_status = "pending"
+                    tracker: TelemetryTaskTracker | None = getattr(
+                        websocket.app.state, "telemetry_tracker", None
+                    )
+                    if tracker is not None:
+                        scheduled = tracker.schedule(
+                            session_id=session_id,
+                            telemetry=telemetry,
+                            end_reason=end_reason,
+                            metrics=metrics,
+                            timeout_seconds=settings.telemetry_write_timeout_seconds + 2.0,
                         )
-                    except Exception as exc:
-                        logger.warning(
-                            "telemetry_finalize_error",
-                            extra={"session_id": session_id, "exception_type": type(exc).__name__},
-                        )
+                        if scheduled is None:
+                            history_status = "disabled"
+                    else:
+                        history_status = "unavailable"
+
                 if cancelled_during_cleanup is None:
                     await _send_json_safe(
                         websocket,
@@ -964,6 +1075,7 @@ async def voice_websocket(websocket: WebSocket) -> None:
                             "session_end",
                             session_id=session_id,
                             reason=end_reason,
+                            history_status=history_status,
                         ),
                     )
                     await _close_ws_safe(websocket, code=close_code, reason=end_reason)

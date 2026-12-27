@@ -30,6 +30,7 @@ from app.rag.storage import (
     validate_storage_path,
 )
 from app.rag.validation import UploadValidationError, validate_upload_bytes
+from app.rate_limit import SlidingWindowLimiter
 from app.schemas import DocumentResponse
 from app.session_manager import SessionManager
 
@@ -154,6 +155,21 @@ async def upload_document(
     storage: SupabaseStorageClient = request.app.state.storage
     coordinator: DocumentIngestionCoordinator = request.app.state.ingestion_coordinator
     manager: SessionManager = request.app.state.session_manager
+
+    upload_limiter: SlidingWindowLimiter | None = getattr(
+        request.app.state, "upload_rate_limiter", None
+    )
+    if upload_limiter is not None:
+        allowed, retry_after = upload_limiter.allow(f"user:{user.user_id}")
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "upload_rate_limited",
+                    "message": "Document upload limit reached. Please try again later.",
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
 
     _check_ingestion_admission(request)
     if not storage.is_configured:
@@ -301,6 +317,21 @@ async def retry_document(
 ) -> DocumentResponse:
     """Retry ingestion for a failed or stale pending/processing document."""
     coordinator: DocumentIngestionCoordinator = request.app.state.ingestion_coordinator
+    upload_limiter: SlidingWindowLimiter | None = getattr(
+        request.app.state, "upload_rate_limiter", None
+    )
+    if upload_limiter is not None:
+        allowed, retry_after = upload_limiter.allow(f"user:{user.user_id}")
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail={
+                    "code": "upload_rate_limited",
+                    "message": "Document upload limit reached. Please try again later.",
+                },
+                headers={"Retry-After": str(retry_after)},
+            )
+
     _check_ingestion_admission(request)
 
     agent = await _get_owned_agent(session, agent_id=agent_id, owner_id=user.user_id)

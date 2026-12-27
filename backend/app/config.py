@@ -154,6 +154,18 @@ class Settings(BaseSettings):
     telemetry_max_retries: int = Field(default=2, ge=0, le=5)
     stale_session_timeout_seconds: int = Field(default=600, ge=60, le=86400)
 
+    # Abuse prevention & public-demo guardrails (Milestone 7.1)
+    public_demo_mode: bool = False
+    trust_proxy_headers: bool = False
+    idle_session_timeout_seconds: int = Field(default=45, ge=0, le=600)
+    ws_max_inbound_audio_bytes_per_sec: int = Field(default=64_000, ge=8_000, le=512_000)
+    rate_limit_ws_per_minute: int = Field(default=20, ge=1, le=600)
+    rate_limit_auth_per_minute: int = Field(default=30, ge=1, le=600)
+    rate_limit_user_per_minute: int = Field(default=120, ge=1, le=1200)
+    rate_limit_uploads_per_hour: int = Field(default=10, ge=1, le=500)
+    daily_voice_sessions_per_user: int = Field(default=0, ge=0, le=1000)
+    telemetry_max_pending_finalizations: int = Field(default=4, ge=1, le=32)
+
     @field_validator(
         "deepgram_api_key",
         "groq_api_key",
@@ -269,6 +281,31 @@ class Settings(BaseSettings):
             raise ValueError(
                 f"Missing required provider credentials: {', '.join(missing)}"
             )
+
+    def validate_production_config(self) -> list[str]:
+        """Return security/config violations when running in ``APP_ENV=production``."""
+        if self.app_env != "production":
+            return []
+        issues: list[str] = []
+        for origin in self.cors_origins:
+            parsed = urlsplit(origin)
+            if parsed.scheme != "https":
+                issues.append(f"FRONTEND_URL origin must use https:// in production: {origin}")
+        if self.enable_demo_seed:
+            issues.append("ENABLE_DEMO_SEED must be false in production.")
+        if self.enable_smart_turn:
+            issues.append("ENABLE_SMART_TURN must be false for the 512 MiB target deployment.")
+        if self.migration_database_url is not None:
+            issues.append("MIGRATION_DATABASE_URL must not be present in the production runtime.")
+        if self.supabase_url and not self.supabase_url.lower().startswith("https://"):
+            issues.append("SUPABASE_URL must use https:// in production.")
+        return issues
+
+    @property
+    def effective_daily_voice_limit(self) -> int:
+        if self.daily_voice_sessions_per_user > 0:
+            return self.daily_voice_sessions_per_user
+        return 20 if self.public_demo_mode else 0
 
 
 @lru_cache
