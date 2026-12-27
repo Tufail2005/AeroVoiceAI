@@ -203,7 +203,7 @@ function DashboardContent() {
                 {formatDurationMs(overview.avg_duration_ms)}
               </p>
               <p className="text-[11px] text-gray-500 mt-1">
-                Ready p50 {formatLatencyMs(overview.session_ready_latency.p50_ms)} (n={overview.session_ready_latency.count})
+                Server Init p50 {formatLatencyMs(overview.session_ready_latency.p50_ms)} (n={overview.session_ready_latency.count})
               </p>
             </div>
           </div>

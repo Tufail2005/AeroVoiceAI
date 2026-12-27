@@ -209,6 +209,8 @@ class SessionTelemetryCollector:
     _flush_task: asyncio.Task[None] | None = None
     _flush_lock: asyncio.Lock | None = None
     _closed: bool = False
+    _session_row_created: bool = False
+    _session_deleted: bool = False
     _had_failure: bool = False
     _had_drop: bool = False
     stats: TelemetryStats = field(default_factory=TelemetryStats)
@@ -297,6 +299,7 @@ class SessionTelemetryCollector:
     def record_init_metrics(self, metrics_map: dict[str, Any]) -> None:
         """Record session initialization timings (monotonic durations only)."""
         allowed = {
+            "ws_accept_to_auth_ms",
             "auth_ms",
             "jwt_verify_ms",
             "db_bootstrap_ms",
@@ -306,6 +309,8 @@ class SessionTelemetryCollector:
             "knowledge_config_ms",
             "tool_config_ms",
             "pipeline_build_ms",
+            "post_auth_ready_ms",
+            "total_server_init_ms",
             "session_ready_ms",
             "cold_start",
         }
@@ -613,23 +618,58 @@ class SessionTelemetryCollector:
             async with session_factory() as db_sess:
                 async with db_sess.begin():
                     await set_transaction_identity(db_sess, self.user_id)
+                    if self._session_deleted:
+                        return
                     if snapshot is not None:
-                        stmt = pg_insert(VoiceSession).values(**snapshot)
-                        update_cols = {
-                            k: stmt.excluded[k]
-                            for k in snapshot
-                            if k not in ("id", "organization_id", "user_id", "started_at", "created_at")
-                        }
-                        # Never let an older snapshot overwrite a newer or terminal state.
-                        stmt = stmt.on_conflict_do_update(
-                            index_elements=[VoiceSession.id],
-                            set_=update_cols,
-                            where=text(
-                                "(voice_sessions.is_terminal = false AND EXCLUDED.is_terminal = true) OR "
-                                "(voice_sessions.is_terminal = false AND voice_sessions.snapshot_seq < EXCLUDED.snapshot_seq)"
-                            ),
-                        )
-                        await db_sess.execute(stmt)
+                        if not self._session_row_created:
+                            stmt = pg_insert(VoiceSession).values(**snapshot)
+                            update_cols = {
+                                k: stmt.excluded[k]
+                                for k in snapshot
+                                if k not in ("id", "organization_id", "user_id", "started_at", "created_at")
+                            }
+                            # Never let an older snapshot overwrite a newer or terminal state.
+                            stmt = stmt.on_conflict_do_update(
+                                index_elements=[VoiceSession.id],
+                                set_=update_cols,
+                                where=text(
+                                    "(voice_sessions.is_terminal = false AND EXCLUDED.is_terminal = true) OR "
+                                    "(voice_sessions.is_terminal = false AND voice_sessions.snapshot_seq < EXCLUDED.snapshot_seq)"
+                                ),
+                            )
+                            await db_sess.execute(stmt)
+                            self._session_row_created = True
+                        else:
+                            # Never resurrect a session that was deleted after creation.
+                            exists = (
+                                await db_sess.execute(
+                                    text("SELECT 1 FROM voice_sessions WHERE id = :id"),
+                                    {"id": self.session_id},
+                                )
+                            ).scalar_one_or_none()
+                            if exists is None:
+                                self._session_deleted = True
+                                self._closed = True
+                                return
+                            update_vals = {
+                                k: snapshot[k]
+                                for k in snapshot
+                                if k not in ("id", "organization_id", "user_id", "started_at", "created_at")
+                            }
+                            await db_sess.execute(
+                                update(VoiceSession)
+                                .where(
+                                    VoiceSession.id == self.session_id,
+                                    text(
+                                        "(voice_sessions.is_terminal = false AND :next_terminal = true) OR "
+                                        "(voice_sessions.is_terminal = false AND voice_sessions.snapshot_seq < :next_seq)"
+                                    ).bindparams(
+                                        next_terminal=bool(snapshot["is_terminal"]),
+                                        next_seq=int(snapshot["snapshot_seq"]),
+                                    ),
+                                )
+                                .values(**update_vals)
+                            )
 
                     for ev in events:
                         if ev.kind == "turn":
@@ -765,6 +805,7 @@ class SessionTelemetryCollector:
                         await asyncio.sleep(0.1 * (2**attempt))
                         continue
                     self._had_failure = True
+                    self.telemetry_status = "degraded"
                     self.stats.persistence_failures += 1
                     logger.warning(
                         "telemetry_persist_failed",
@@ -839,11 +880,12 @@ class SessionTelemetryCollector:
                 playback = "superseded"
             else:
                 playback = "not_applicable"
-            gen_type = "greeting" if rec.turn_id is None else "response"
-            turn_cat = "greeting" if rec.turn_id is None else getattr(rec, "turn_category", "ordinary")
+            is_greeting = rec.turn_id is None or rec.turn_id == 0
+            gen_type = "greeting" if is_greeting else "response"
+            turn_cat = "greeting" if is_greeting else getattr(rec, "turn_category", "ordinary")
             self.record_generation(
                 generation_id=gid,
-                turn_id=rec.turn_id,
+                turn_id=None if is_greeting else rec.turn_id,
                 generation_type=gen_type,
                 turn_category=turn_cat,
                 response_text=rec.assistant_text or None,

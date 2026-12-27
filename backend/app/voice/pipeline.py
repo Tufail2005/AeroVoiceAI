@@ -1118,6 +1118,7 @@ class _PreLLMEventProcessor(FrameProcessor):
                                 "retrieval_cleanup_completed",
                                 turn_id=rec.turn_id,
                                 generation_id=rec.generation_id,
+                                cancelled=True,
                                 duration_ms=round((finished_at - retrieval_started_at) * 1000.0, 2),
                                 cancel_to_cleanup_ms=(
                                     round((finished_at - cancel_req_at) * 1000.0, 2)
@@ -1170,6 +1171,7 @@ class _PreLLMEventProcessor(FrameProcessor):
                             selected_source_count=len(sources),
                             evidence_status=rag_result.status,
                             retrieval_error=rag_result.error_code,
+                            sources=sources,
                         )
                         await self.push_frame(
                             OutputTransportMessageUrgentFrame(
@@ -2111,7 +2113,11 @@ def build_voice_pipeline(
         user_ref = next(
             (m for m in reversed(messages) if m.get("role") == "user"), None
         )
-        session_metrics.mark_turn_committed(turn_id, user_message_ref=user_ref)
+        session_metrics.mark_turn_committed(
+            turn_id,
+            user_message_ref=user_ref,
+            transcript_text=content.strip(),
+        )
 
     return VoicePipelineBundle(
         session_id=session_id,

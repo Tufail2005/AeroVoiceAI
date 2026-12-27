@@ -16,12 +16,8 @@ Real-time English voice assistant built with a Next.js frontend and a FastAPI + 
 
 ### Planned (Not Yet Implemented)
 
-- **Milestone 3 (Next):** PDF/TXT ingestion, `gemini-embedding-2` vectors, hybrid retrieval, and cited RAG answers.
-- **Milestone 4:** Backchannel discrimination, Smart Turn evaluation, and reversible interruption handling.
-- **Milestone 5:** Dental booking and real-estate listing tools.
-- **Milestone 6:** Sessions dashboard and end-to-end latency view.
-- **Milestone 7:** Render and Vercel deployment validation.
-- **Deferred:** Hindi / Hinglish multilingual support.
+- **Milestone 7 (Next):** Render and Vercel deployment validation, region co-location, and full 18-scenario live browser checklist.
+- **Deferred:** Hindi / Hinglish multilingual support (deferred from Milestone 1.4).
 
 ## Architecture
 

@@ -231,3 +231,165 @@ def test_sessions_and_analytics_require_auth():
         assert client.get("/api/analytics/tools").status_code in (401, 503)
         assert client.get("/api/analytics/interruptions").status_code in (401, 503)
         assert client.get("/api/analytics/knowledge").status_code in (401, 503)
+
+
+def test_real_pipeline_event_shapes_and_transcript_toggle():
+    for store_tx in (False, True):
+        tel = SessionTelemetryCollector(
+            session_id=uuid.uuid4(),
+            organization_id=uuid.uuid4(),
+            agent_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            agent_name_snapshot="Dental Demo",
+            voice_id_snapshot="aura-asteria-en",
+            db=_mock_db(),
+            enabled=True,
+            store_transcripts=store_tx,
+        )
+        metrics = SessionMetrics(session_id=str(tel.session_id), telemetry=tel)
+        metrics.mark_turn_committed(1, transcript_text="How much is a root canal?")
+        metrics.log_event(
+            "retrieval_completed",
+            turn_id=1,
+            generation_id=1,
+            retrieved_chunk_count=6,
+            selected_source_count=3,
+            evidence_status="sufficient",
+            retrieval_total_ms=380.0,
+            query_embedding_ms=190.0,
+            vector_search_ms=120.0,
+            full_text_search_ms=40.0,
+            fusion_ms=5.0,
+            sources=[{"document_title": "Clinic Pricing.pdf", "page_start": 2, "content": "SECRET"}],
+        )
+        metrics.log_event("retrieval_skipped", turn_id=2, generation_id=2, retrieval_skip_reason="tool_only_query")
+        metrics.log_event(
+            "retrieval_cleanup_completed",
+            turn_id=3,
+            generation_id=3,
+            cancelled=True,
+            duration_ms=95.0,
+            cancel_to_cleanup_ms=18.0,
+        )
+        metrics.log_event(
+            "booking_committed",
+            turn_id=2,
+            generation_id=2,
+            confirmation_id="cfm_1",
+            booking_reference="AV-ABC123",
+            duration_ms=410.0,
+        )
+        metrics.log_event(
+            "idempotent_result_reused",
+            turn_id=3,
+            generation_id=3,
+            confirmation_id="cfm_1",
+            booking_reference="AV-ABC123",
+            duration_ms=22.0,
+        )
+        metrics.log_event(
+            "playback_cleared",
+            generation_id=1,
+            candidate_id=1,
+            cancellation_latency_ms=45.0,
+        )
+        metrics.log_event(
+            "booking_confirmation_declined",
+            turn_id=4,
+            generation_id=4,
+            confirmation_id="cfm_2",
+        )
+
+        drained = []
+        assert tel._queue is not None
+        while not tel._queue.empty():
+            drained.append(tel._queue.get_nowait())
+
+        turn_ev = next(e for e in drained if e.kind == "turn")
+        if store_tx:
+            assert turn_ev.payload["transcript_text"] == "How much is a root canal?"
+        else:
+            assert turn_ev.payload["transcript_text"] is None
+
+        rag_done = next(e for e in drained if e.kind == "retrieval" and e.payload["status"] == "completed")
+        assert rag_done.payload["candidate_count"] == 6
+        assert rag_done.payload["selected_count"] == 3
+        assert len(rag_done.payload["sources"]) == 1
+        assert "content" not in rag_done.payload["sources"][0]
+
+        rag_skip = next(e for e in drained if e.kind == "retrieval" and e.payload["status"] == "skipped")
+        assert rag_skip.payload["reason"] == "tool_only_query"
+
+        rag_cancel = next(e for e in drained if e.kind == "retrieval" and e.payload["status"] == "cancelled")
+        assert rag_cancel.payload["cancel_to_cleanup_ms"] == 18.0
+
+        book_ev = next(e for e in drained if e.kind == "tool" and e.payload["execution_status"] == "booking_committed")
+        assert book_ev.payload["booking_reference"] == "AV-ABC123"
+        assert book_ev.payload["confirmation_status"] == "booked"
+
+        replay_ev = next(e for e in drained if e.kind == "tool" and e.payload["execution_status"] == "idempotent_replay")
+        assert replay_ev.payload["booking_reference"] == "AV-ABC123"
+
+        decl_ev = next(e for e in drained if e.kind == "tool" and e.payload["execution_status"] == "confirmation_declined")
+        assert decl_ev.payload["confirmation_status"] == "declined"
+
+        int_ev = next(e for e in drained if e.kind == "interruption")
+        assert int_ev.payload["playback_cleared"] is True
+        assert int_ev.payload["cancellation_latency_ms"] == 45.0
+
+
+def test_greeting_turn_id_zero_persisted_as_greeting_with_null_turn_id():
+    tel = SessionTelemetryCollector(
+        session_id=uuid.uuid4(),
+        organization_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        agent_name_snapshot="Dental Demo",
+        voice_id_snapshot="aura-asteria-en",
+        db=_mock_db(),
+        enabled=True,
+        store_transcripts=True,
+    )
+    metrics = SessionMetrics(session_id=str(tel.session_id), telemetry=tel)
+    rec = metrics.start_generation(turn_id=0)
+    rec.assistant_text = "Hello! Welcome to Dental Demo."
+    tel._ingest_final_metrics(metrics)
+
+    assert tel._queue is not None
+    gen_ev = tel._queue.get_nowait()
+    assert gen_ev.kind == "generation"
+    assert gen_ev.payload["generation_type"] == "greeting"
+    assert gen_ev.payload["turn_category"] == "greeting"
+    assert gen_ev.payload["turn_id"] is None
+    assert gen_ev.payload["response_text"] == "Hello! Welcome to Dental Demo."
+
+
+def test_init_metrics_accept_separate_server_boundaries():
+    tel = SessionTelemetryCollector(
+        session_id=uuid.uuid4(),
+        organization_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        agent_name_snapshot="Dental Demo",
+        voice_id_snapshot="aura-asteria-en",
+        db=_mock_db(),
+        enabled=True,
+    )
+    tel.record_init_metrics(
+        {
+            "ws_accept_to_auth_ms": 12.5,
+            "jwt_verify_ms": 0.4,
+            "db_bootstrap_ms": 2473.0,
+            "pipeline_build_ms": 46.7,
+            "post_auth_ready_ms": 46.9,
+            "total_server_init_ms": 2533.1,
+            "session_ready_ms": 2533.1,
+        }
+    )
+    assert tel.init_metrics["ws_accept_to_auth_ms"] == 12.5
+    assert tel.init_metrics["pipeline_build_ms"] == 46.7
+    assert tel.init_metrics["post_auth_ready_ms"] == 46.9
+    assert tel.init_metrics["total_server_init_ms"] == 2533.1
+    assert tel.init_metrics["session_ready_ms"] == 2533.1
+    assert tel.init_metrics["session_ready_ms"] > tel.init_metrics["pipeline_build_ms"]
+

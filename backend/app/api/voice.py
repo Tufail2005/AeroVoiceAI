@@ -389,9 +389,11 @@ async def _load_session_bootstrap(
 async def _authenticate_websocket(
     websocket: WebSocket,
     settings: Settings,
+    *,
+    ws_accepted_at: float | None = None,
 ) -> tuple[AuthenticatedUser, AgentConfig, bool, set[str], dict[str, float]] | None:
     """Validate initial JSON auth frame, JWT, and agent bootstrap before allocating providers."""
-    auth_started = time.perf_counter()
+    auth_started = ws_accepted_at if ws_accepted_at is not None else time.perf_counter()
     init_timings: dict[str, float] = {}
     try:
         async with asyncio.timeout(settings.ws_auth_timeout_seconds):
@@ -411,6 +413,8 @@ async def _authenticate_websocket(
         )
         await _close_ws_safe(websocket, code=WS_POLICY_VIOLATION, reason="Auth timeout")
         return None
+
+    init_timings["ws_accept_to_auth_ms"] = round((time.perf_counter() - auth_started) * 1000.0, 2)
 
     if message.get("type") == "websocket.disconnect":
         return None
@@ -629,9 +633,14 @@ async def voice_websocket(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
+    ws_accepted_at = time.perf_counter()
 
     async with _pending_auth_semaphore:
-        auth_result = await _authenticate_websocket(websocket, settings)
+        auth_result = await _authenticate_websocket(
+            websocket,
+            settings,
+            ws_accepted_at=ws_accepted_at,
+        )
     if auth_result is None:
         return
     user, agent_config, bootstrapped_has_docs, bootstrapped_tools, init_timings = auth_result
@@ -835,12 +844,15 @@ async def voice_websocket(websocket: WebSocket) -> None:
 
                 from pipecat.frames.frames import OutputTransportMessageUrgentFrame
 
-                session_ready_ms = metrics.mark_session_ready()
+                post_auth_ready_ms = metrics.mark_session_ready()
+                total_server_init_ms = round((time.perf_counter() - ws_accepted_at) * 1000.0, 2)
                 if telemetry is not None:
                     telemetry.record_init_metrics(
                         {
                             "pipeline_build_ms": pipeline_build_ms,
-                            "session_ready_ms": session_ready_ms,
+                            "post_auth_ready_ms": post_auth_ready_ms,
+                            "total_server_init_ms": total_server_init_ms,
+                            "session_ready_ms": total_server_init_ms,
                         }
                     )
                     telemetry.mark_active()

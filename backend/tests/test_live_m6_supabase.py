@@ -133,6 +133,7 @@ async def test_live_m6_rls_telemetry_and_analytics():
                 db=db,
                 enabled=True,
                 store_transcripts=False,
+                write_timeout_seconds=10.0,
             )
             tel.record_init_metrics({"auth_ms": 120.5, "session_ready_ms": 1450.2, "cold_start": False})
             tel.mark_active()

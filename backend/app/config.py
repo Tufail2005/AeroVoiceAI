@@ -150,7 +150,7 @@ class Settings(BaseSettings):
     telemetry_queue_max_size: int = Field(default=256, ge=16, le=4096)
     telemetry_batch_size: int = Field(default=25, ge=1, le=200)
     telemetry_flush_interval_seconds: float = Field(default=2.0, gt=0.1, le=30.0)
-    telemetry_write_timeout_seconds: float = Field(default=4.0, gt=0.2, le=20.0)
+    telemetry_write_timeout_seconds: float = Field(default=10.0, gt=0.2, le=20.0)
     telemetry_max_retries: int = Field(default=2, ge=0, le=5)
     stale_session_timeout_seconds: int = Field(default=600, ge=60, le=86400)
 

@@ -89,6 +89,7 @@ async def get_analytics_overview(
                             COUNT(*) FILTER (WHERE vs.telemetry_status IN ('degraded', 'partial', 'stale_reconciled'))::int AS incomplete_telemetry_sessions,
                             AVG(vs.duration_ms)::float AS avg_duration_ms,
                             COALESCE(SUM(vs.total_user_turns), 0)::int AS total_turns,
+                            COALESCE(SUM(vs.total_assistant_generations), 0)::int AS total_assistant_generations,
                             COALESCE(SUM(vs.rag_query_count), 0)::int AS total_rag_queries,
                             COALESCE(SUM(vs.tool_execution_count), 0)::int AS total_tool_executions,
                             COALESCE(SUM(vs.confirmed_interruptions), 0)::int AS confirmed_interruptions,
@@ -96,11 +97,11 @@ async def get_analytics_overview(
                             COALESCE(SUM(vs.recovered_pauses), 0)::int AS recovered_pauses,
                             COUNT(*) FILTER (WHERE vs.rag_query_count > 0)::int AS sessions_with_rag,
                             COUNT(*) FILTER (WHERE vs.tool_execution_count > 0)::int AS sessions_with_tools,
-                            percentile_cont(0.5) WITHIN GROUP (ORDER BY (vs.init_metrics->>'session_ready_ms')::float)
-                                FILTER (WHERE vs.init_metrics ? 'session_ready_ms' AND (vs.init_metrics->>'session_ready_ms') IS NOT NULL) AS ready_p50_ms,
-                            percentile_cont(0.95) WITHIN GROUP (ORDER BY (vs.init_metrics->>'session_ready_ms')::float)
-                                FILTER (WHERE vs.init_metrics ? 'session_ready_ms' AND (vs.init_metrics->>'session_ready_ms') IS NOT NULL) AS ready_p95_ms,
-                            COUNT(*) FILTER (WHERE vs.init_metrics ? 'session_ready_ms' AND (vs.init_metrics->>'session_ready_ms') IS NOT NULL)::int AS ready_sample_count
+                            percentile_cont(0.5) WITHIN GROUP (ORDER BY COALESCE((vs.init_metrics->>'total_server_init_ms')::float, (vs.init_metrics->>'session_ready_ms')::float))
+                                FILTER (WHERE COALESCE(vs.init_metrics->>'total_server_init_ms', vs.init_metrics->>'session_ready_ms') IS NOT NULL) AS ready_p50_ms,
+                            percentile_cont(0.95) WITHIN GROUP (ORDER BY COALESCE((vs.init_metrics->>'total_server_init_ms')::float, (vs.init_metrics->>'session_ready_ms')::float))
+                                FILTER (WHERE COALESCE(vs.init_metrics->>'total_server_init_ms', vs.init_metrics->>'session_ready_ms') IS NOT NULL) AS ready_p95_ms,
+                            COUNT(*) FILTER (WHERE COALESCE(vs.init_metrics->>'total_server_init_ms', vs.init_metrics->>'session_ready_ms') IS NOT NULL)::int AS ready_sample_count
                         FROM voice_sessions vs
                         JOIN organizations o ON o.id = vs.organization_id
                         WHERE o.owner_id = :uid
@@ -183,17 +184,20 @@ async def get_analytics_overview(
 
     total = int(row["total_sessions"] or 0)
     completed = int(row["completed_sessions"] or 0)
+    failed = int(row["failed_sessions"] or 0)
     return {
         "window": {"start": start_dt.isoformat(), "end": end_dt.isoformat(), "range": range_key},
         "total_sessions": total,
         "completed_sessions": completed,
         "disconnected_sessions": int(row["disconnected_sessions"] or 0),
         "timed_out_sessions": int(row["timed_out_sessions"] or 0),
-        "failed_sessions": int(row["failed_sessions"] or 0),
+        "failed_sessions": failed,
+        "failure_rate": round(failed / total, 4) if total > 0 else None,
         "incomplete_telemetry_sessions": int(row["incomplete_telemetry_sessions"] or 0),
         "completion_rate": round(completed / total, 4) if total > 0 else None,
         "avg_duration_ms": round(row["avg_duration_ms"], 1) if row["avg_duration_ms"] is not None else None,
         "total_turns": int(row["total_turns"] or 0),
+        "total_assistant_generations": int(row["total_assistant_generations"] or 0),
         "avg_turns_per_session": round(row["total_turns"] / total, 2) if total > 0 else None,
         "rag_usage_rate": round(row["sessions_with_rag"] / total, 4) if total > 0 else None,
         "total_rag_queries": int(row["total_rag_queries"] or 0),

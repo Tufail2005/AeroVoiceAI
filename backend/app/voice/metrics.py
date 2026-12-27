@@ -180,6 +180,7 @@ class CommittedTurn:
 
     turn_id: int
     user_message_ref: dict[str, Any] | None = None
+    transcript_text: str | None = None
     final_transcript_at: float | None = None
     committed_at: float | None = None
     status: TurnResolutionStatus = "pending"
@@ -290,16 +291,26 @@ class SessionMetrics:
         try:
             if event in ("provider_failure", "session_failure_reason"):
                 tel.record_error()
-            elif event == "user_turn_committed" and turn_id is not None:
-                tel.record_turn(turn_id=turn_id, status="pending")
-            elif event == "user_turn_suppressed" and turn_id is not None:
+            elif event == "user_turn_committed" and turn_id is not None and turn_id >= 1:
+                tel.record_turn(
+                    turn_id=turn_id,
+                    status="pending",
+                    transcript_text=str(extra.get("transcript_text")) if extra.get("transcript_text") else None,
+                )
+            elif event == "user_turn_suppressed" and turn_id is not None and turn_id >= 1:
                 tel.record_turn(turn_id=turn_id, status="suppressed", resolution_reason=str(extra.get("reason") or "suppressed"))
-            elif event == "user_turn_abandoned" and turn_id is not None:
+            elif event == "user_turn_abandoned" and turn_id is not None and turn_id >= 1:
                 tel.record_turn(turn_id=turn_id, status="abandoned", resolution_reason=str(extra.get("reason") or "abandoned"))
-            elif event == "user_turn_cancelled" and turn_id is not None:
+            elif event == "user_turn_cancelled" and turn_id is not None and turn_id >= 1:
                 tel.record_turn(turn_id=turn_id, status="cancelled", resolution_reason=str(extra.get("reason") or "cancelled"))
             elif event == "retrieval_completed":
                 key = f"t{turn_id or 0}_g{generation_id or 0}_completed"
+                cand_count = extra.get("retrieved_chunk_count")
+                if cand_count is None:
+                    cand_count = int(extra.get("semantic_candidates") or 0) + int(extra.get("fts_candidates") or 0)  # type: ignore[arg-type]
+                sel_count = extra.get("selected_source_count")
+                if sel_count is None:
+                    sel_count = extra.get("selected_count") or extra.get("chunk_count") or 0
                 tel.record_retrieval(
                     event_key=key,
                     turn_id=turn_id,
@@ -312,9 +323,10 @@ class SessionMetrics:
                     fts_search_ms=extra.get("full_text_search_ms"),  # type: ignore[arg-type]
                     fusion_ms=extra.get("fusion_ms"),  # type: ignore[arg-type]
                     total_ms=duration_ms if duration_ms is not None else extra.get("retrieval_total_ms"),  # type: ignore[arg-type]
-                    candidate_count=int(extra.get("semantic_candidates") or 0) + int(extra.get("fts_candidates") or 0),  # type: ignore[arg-type]
-                    selected_count=int(extra.get("selected_count") or extra.get("chunk_count") or 0),  # type: ignore[arg-type]
+                    candidate_count=int(cand_count),  # type: ignore[arg-type]
+                    selected_count=int(sel_count),  # type: ignore[arg-type]
                     sources=extra.get("sources") if isinstance(extra.get("sources"), list) else None,
+                    reason=str(extra.get("retrieval_error")) if extra.get("retrieval_error") else None,
                 )
             elif event == "retrieval_skipped":
                 key = f"t{turn_id or 0}_g{generation_id or 0}_skipped"
@@ -323,9 +335,11 @@ class SessionMetrics:
                     turn_id=turn_id,
                     generation_id=generation_id,
                     status="skipped",
-                    reason=str(extra.get("reason") or "skipped"),
+                    reason=str(extra.get("retrieval_skip_reason") or extra.get("reason") or "skipped"),
                 )
-            elif event == "retrieval_cleanup_completed" and extra.get("cancelled"):
+            elif event == "retrieval_cleanup_completed" and (
+                extra.get("cancelled") or extra.get("cancel_to_cleanup_ms") is not None
+            ):
                 key = f"t{turn_id or 0}_g{generation_id or 0}_cancelled"
                 tel.record_retrieval(
                     event_key=key,
@@ -358,8 +372,22 @@ class SessionMetrics:
                     execution_duration_ms=duration_ms,
                     error_code=str(extra.get("reason") or extra.get("exception_type") or "failed"),
                 )
-            elif event == "booking_confirmation_resolved":
-                raw_outcome = str(extra.get("outcome") or "completed")
+            elif event in (
+                "booking_confirmation_resolved",
+                "booking_committed",
+                "idempotent_result_reused",
+                "booking_confirmation_declined",
+                "booking_conflict",
+                "booking_outcome_unknown",
+            ):
+                event_outcome_map = {
+                    "booking_committed": "booked",
+                    "idempotent_result_reused": "idempotent_replay",
+                    "booking_confirmation_declined": "declined",
+                    "booking_conflict": "slot_conflict",
+                    "booking_outcome_unknown": "outcome_unknown",
+                }
+                raw_outcome = str(extra.get("outcome") or event_outcome_map.get(event) or "completed")
                 status_map = {
                     "booked": "booking_committed",
                     "idempotent_replay": "idempotent_replay",
@@ -378,13 +406,14 @@ class SessionMetrics:
                     booking_reference=str(extra.get("booking_reference")) if extra.get("booking_reference") else None,
                     execution_duration_ms=duration_ms,
                     sanitized_summary=f"Booking {raw_outcome}",
-                    error_code=str(extra.get("error_code")) if extra.get("error_code") else None,
+                    error_code=str(extra.get("error_code") or extra.get("reason")) if (extra.get("error_code") or extra.get("reason")) else None,
                 )
             elif event in (
                 "playback_pause_requested",
                 "playback_pause_confirmed",
                 "playback_resume_requested",
                 "playback_resumed",
+                "playback_cleared",
                 "generation_invalidated",
             ):
                 raw_cand = extra.get("candidate_id")
@@ -402,10 +431,20 @@ class SessionMetrics:
                     elif event == "playback_resumed":
                         st["resume_acknowledged"] = True
                         st["decision"] = "recovered"
+                    elif event == "playback_cleared":
+                        st["playback_cleared"] = True
                     elif event == "generation_invalidated":
                         st["cancellation_requested"] = True
                         st["decision"] = "confirmed"
                         st["reason"] = str(extra.get("interruption_reason") or "confirmed")
+                    for lat_key in (
+                        "candidate_duration_ms",
+                        "cancellation_latency_ms",
+                        "recovery_latency_ms",
+                        "pause_to_resume_ms",
+                    ):
+                        if extra.get(lat_key) is not None:
+                            st[lat_key] = extra.get(lat_key)
                     tel.record_interruption(
                         candidate_id=raw_cand,
                         interrupted_generation_id=st.get("interrupted_generation_id"),
@@ -417,6 +456,10 @@ class SessionMetrics:
                         resume_acknowledged=bool(st.get("resume_acknowledged")),
                         cancellation_requested=bool(st.get("cancellation_requested")),
                         playback_cleared=bool(st.get("playback_cleared")),
+                        candidate_duration_ms=st.get("candidate_duration_ms"),
+                        cancellation_latency_ms=st.get("cancellation_latency_ms"),
+                        recovery_latency_ms=st.get("recovery_latency_ms"),
+                        pause_to_resume_ms=st.get("pause_to_resume_ms"),
                     )
         except Exception:
             pass
@@ -1079,6 +1122,7 @@ class SessionMetrics:
         turn_id: int | None = None,
         *,
         user_message_ref: dict[str, Any] | None = None,
+        transcript_text: str | None = None,
     ) -> int:
         tid = turn_id if turn_id is not None else self.ensure_user_turn()
         final_at, committed_at = self._user_turn_timestamps.get(tid, (None, None))
@@ -1088,6 +1132,7 @@ class SessionMetrics:
             ct = CommittedTurn(
                 turn_id=tid,
                 user_message_ref=user_message_ref,
+                transcript_text=transcript_text,
                 final_transcript_at=final_at,
                 committed_at=committed_at,
             )
@@ -1095,7 +1140,11 @@ class SessionMetrics:
             if user_message_ref is not None:
                 self._msg_id_to_turn_id[id(user_message_ref)] = tid
             self._latest_committed_turn_id = tid
-            self._log("user_turn_committed", turn_id=tid)
+            self._log(
+                "user_turn_committed",
+                turn_id=tid,
+                transcript_text=transcript_text,
+            )
             self._evict_old_turns()
         # Next user utterance will start a fresh user turn id.
         if self._active_user_turn_id == tid:

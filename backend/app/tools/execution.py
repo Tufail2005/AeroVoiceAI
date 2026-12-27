@@ -582,6 +582,7 @@ class ToolExecutor:
                 turn_id=turn_id,
                 generation_id=generation_id,
                 confirmation_id=confirmation.confirmation_id,
+                booking_reference=result.get("booking_reference"),
                 duration_ms=duration_ms,
             )
         elif result.get("status") in ("slot_conflict", "slot_unavailable"):
