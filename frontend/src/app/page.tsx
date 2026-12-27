@@ -10,7 +10,7 @@ export default function Home() {
 
   useEffect(() => {
     if (loading) return;
-    router.replace(session ? "/agents" : "/login");
+    router.replace(session ? "/dashboard" : "/login");
   }, [loading, session, router]);
 
   return (

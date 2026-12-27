@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -519,3 +520,367 @@ class Property(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+SESSION_STATUSES = (
+    "initializing",
+    "active",
+    "completed",
+    "disconnected",
+    "timed_out",
+    "failed",
+    "server_interrupted",
+)
+TELEMETRY_STATUSES = ("complete", "partial", "degraded", "stale_reconciled")
+GENERATION_TYPES = ("greeting", "response", "tool_continuation", "regeneration")
+TURN_CATEGORIES = ("ordinary", "rag", "tool", "mixed", "greeting")
+SERVER_TX_STATUSES = ("not_started", "partial", "completed", "cancelled")
+BROWSER_PLAYBACK_STATUSES = (
+    "not_applicable",
+    "awaiting_ack",
+    "confirmed",
+    "interrupted",
+    "superseded",
+    "unavailable",
+)
+RETRIEVAL_STATUSES = ("completed", "skipped", "cancelled", "failed", "timeout")
+TOOL_EXECUTION_STATUSES = (
+    "started",
+    "completed",
+    "failed",
+    "unauthorized",
+    "confirmation_required",
+    "confirmation_declined",
+    "booking_committed",
+    "idempotent_replay",
+    "slot_conflict",
+    "outcome_unknown",
+    "expired",
+    "cancelled",
+)
+INTERRUPTION_DECISIONS = ("confirmed", "rejected", "recovered", "pending", "timeout")
+
+
+class VoiceSession(Base):
+    """Persisted voice call lifecycle and bounded summary counters (Milestone 6)."""
+
+    __tablename__ = "voice_sessions"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["organization_id"],
+            ["organizations.id"],
+            name="fk_voice_sessions_org_organizations",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["agent_id"],
+            ["agents.id"],
+            name="fk_voice_sessions_agent_agents",
+            ondelete="SET NULL",
+        ),
+        Index(
+            "ix_voice_sessions_org_started",
+            "organization_id",
+            text("started_at DESC"),
+            text("id DESC"),
+        ),
+        Index(
+            "ix_voice_sessions_org_agent_started",
+            "organization_id",
+            "agent_id",
+            text("started_at DESC"),
+        ),
+        Index("ix_voice_sessions_org_status", "organization_id", "status"),
+        Index(
+            "ix_voice_sessions_stale_active",
+            "is_terminal",
+            "updated_at",
+            postgresql_where=text("is_terminal = false"),
+        ),
+        CheckConstraint(
+            "status IN ('initializing', 'active', 'completed', 'disconnected', "
+            "'timed_out', 'failed', 'server_interrupted')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "telemetry_status IN ('complete', 'partial', 'degraded', 'stale_reconciled')",
+            name="telemetry_status_valid",
+        ),
+        CheckConstraint(
+            "duration_ms IS NULL OR duration_ms >= 0",
+            name="duration_non_negative",
+        ),
+        CheckConstraint(
+            "total_user_turns >= 0 AND total_assistant_generations >= 0 AND "
+            "confirmed_interruptions >= 0 AND temporary_pauses >= 0 AND "
+            "recovered_pauses >= 0 AND rag_query_count >= 0 AND "
+            "tool_execution_count >= 0 AND error_count >= 0 AND snapshot_seq >= 0",
+            name="counts_non_negative",
+        ),
+        CheckConstraint(
+            "char_length(btrim(agent_name_snapshot)) BETWEEN 1 AND 80",
+            name="agent_name_length",
+        ),
+        CheckConstraint(
+            "char_length(btrim(voice_id_snapshot)) BETWEEN 1 AND 80",
+            name="voice_id_length",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_name_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    voice_id_snapshot: Mapped[str] = mapped_column(Text, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ready_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="initializing", default="initializing"
+    )
+    end_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    transcripts_retained: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false", default=False
+    )
+    total_user_turns: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    total_assistant_generations: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    confirmed_interruptions: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    temporary_pauses: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    recovered_pauses: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    rag_query_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    tool_execution_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    error_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    telemetry_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="partial", default="partial"
+    )
+    init_metrics: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict
+    )
+    snapshot_seq: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    is_terminal: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default="false", default=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class VoiceTurn(Base):
+    """Logical user turn persisted independently of assistant generations."""
+
+    __tablename__ = "voice_turns"
+    __table_args__ = (
+        ForeignKeyConstraint(["session_id"], ["voice_sessions.id"], name="fk_voice_turns_session", ondelete="CASCADE"),
+        ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_voice_turns_org", ondelete="CASCADE"),
+        ForeignKeyConstraint(["agent_id"], ["agents.id"], name="fk_voice_turns_agent", ondelete="SET NULL"),
+        UniqueConstraint("session_id", "turn_id", name="uq_voice_turns_session_turn"),
+        Index("ix_voice_turns_org_session", "organization_id", "session_id"),
+        CheckConstraint("turn_id >= 1", name="turn_id_positive"),
+        CheckConstraint(
+            "status IN ('pending', 'generated', 'suppressed', 'cancelled', 'abandoned')",
+            name="status_valid",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    turn_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    transcript_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    committed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending", default="pending")
+    resolution_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    timing_metrics: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class VoiceGeneration(Base):
+    """Assistant response attempt with separate server transmission and browser ack states."""
+
+    __tablename__ = "voice_generations"
+    __table_args__ = (
+        ForeignKeyConstraint(["session_id"], ["voice_sessions.id"], name="fk_voice_generations_session", ondelete="CASCADE"),
+        ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_voice_generations_org", ondelete="CASCADE"),
+        ForeignKeyConstraint(["agent_id"], ["agents.id"], name="fk_voice_generations_agent", ondelete="SET NULL"),
+        UniqueConstraint("session_id", "generation_id", name="uq_voice_generations_session_gen"),
+        Index("ix_voice_generations_org_session", "organization_id", "session_id"),
+        Index("ix_voice_generations_org_created", "organization_id", text("created_at DESC")),
+        CheckConstraint("generation_id >= 1", name="gen_id_positive"),
+        CheckConstraint(
+            "generation_type IN ('greeting', 'response', 'tool_continuation', 'regeneration')",
+            name="type_valid",
+        ),
+        CheckConstraint(
+            "turn_category IN ('ordinary', 'rag', 'tool', 'mixed', 'greeting')",
+            name="category_valid",
+        ),
+        CheckConstraint(
+            "completion_status IN ('pending', 'generating', 'synthesizing', 'transmitting', "
+            "'awaiting_playback_ack', 'completed', 'cancelled', 'interrupted', 'failed')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "server_tx_status IN ('not_started', 'partial', 'completed', 'cancelled')",
+            name="server_tx_valid",
+        ),
+        CheckConstraint(
+            "browser_playback_status IN ('not_applicable', 'awaiting_ack', 'confirmed', "
+            "'interrupted', 'superseded', 'unavailable')",
+            name="playback_valid",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    turn_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    generation_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    generation_type: Mapped[str] = mapped_column(Text, nullable=False, server_default="response", default="response")
+    turn_category: Mapped[str] = mapped_column(Text, nullable=False, server_default="ordinary", default="ordinary")
+    response_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    completion_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending", default="pending")
+    interruption_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    server_tx_status: Mapped[str] = mapped_column(Text, nullable=False, server_default="not_started", default="not_started")
+    browser_playback_status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default="not_applicable", default="not_applicable"
+    )
+    latency_metrics: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class VoiceRetrievalEvent(Base):
+    """Bounded RAG retrieval metadata (no full document text or embeddings)."""
+
+    __tablename__ = "voice_retrieval_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["session_id"], ["voice_sessions.id"], name="fk_voice_retrieval_events_session", ondelete="CASCADE"),
+        ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_voice_retrieval_events_org", ondelete="CASCADE"),
+        ForeignKeyConstraint(["agent_id"], ["agents.id"], name="fk_voice_retrieval_events_agent", ondelete="SET NULL"),
+        UniqueConstraint("session_id", "event_key", name="uq_voice_retrieval_session_key"),
+        Index("ix_voice_retrieval_org_session", "organization_id", "session_id"),
+        CheckConstraint(
+            "status IN ('completed', 'skipped', 'cancelled', 'failed', 'timeout')",
+            name="status_valid",
+        ),
+        CheckConstraint("candidate_count >= 0 AND selected_count >= 0", name="counts_non_negative"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    turn_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    generation_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    event_key: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    strategy: Mapped[str | None] = mapped_column(Text, nullable=True)
+    evidence_status: Mapped[str | None] = mapped_column(Text, nullable=True)
+    embedding_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    vector_search_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fts_search_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    fusion_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    total_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cancel_to_cleanup_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    candidate_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    selected_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0", default=0)
+    sources: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb"), default=list
+    )
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class VoiceToolEvent(Base):
+    """Sanitized business tool execution and booking confirmation telemetry."""
+
+    __tablename__ = "voice_tool_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["session_id"], ["voice_sessions.id"], name="fk_voice_tool_events_session", ondelete="CASCADE"),
+        ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_voice_tool_events_org", ondelete="CASCADE"),
+        ForeignKeyConstraint(["agent_id"], ["agents.id"], name="fk_voice_tool_events_agent", ondelete="SET NULL"),
+        UniqueConstraint("session_id", "execution_id", name="uq_voice_tool_events_session_exec"),
+        Index("ix_voice_tool_events_org_session", "organization_id", "session_id"),
+        Index("ix_voice_tool_events_org_tool_created", "organization_id", "tool_name", text("created_at DESC")),
+        CheckConstraint(
+            "execution_status IN ('started', 'completed', 'failed', 'unauthorized', "
+            "'confirmation_required', 'confirmation_declined', 'booking_committed', "
+            "'idempotent_replay', 'slot_conflict', 'outcome_unknown', 'expired', 'cancelled')",
+            name="status_valid",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    turn_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    generation_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    execution_id: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_name: Mapped[str] = mapped_column(Text, nullable=False)
+    execution_status: Mapped[str] = mapped_column(Text, nullable=False)
+    confirmation_status: Mapped[str | None] = mapped_column(Text, nullable=True)
+    booking_reference: Mapped[str | None] = mapped_column(Text, nullable=True)
+    auth_duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    execution_duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    sanitized_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class VoiceInterruptionEvent(Base):
+    """TurnSense interruption candidate and reversible pause/resume diagnostics."""
+
+    __tablename__ = "voice_interruption_events"
+    __table_args__ = (
+        ForeignKeyConstraint(["session_id"], ["voice_sessions.id"], name="fk_voice_interruption_events_session", ondelete="CASCADE"),
+        ForeignKeyConstraint(["organization_id"], ["organizations.id"], name="fk_voice_interruption_events_org", ondelete="CASCADE"),
+        ForeignKeyConstraint(["agent_id"], ["agents.id"], name="fk_voice_interruption_events_agent", ondelete="SET NULL"),
+        UniqueConstraint("session_id", "candidate_id", name="uq_voice_interruptions_session_cand"),
+        Index("ix_voice_interruption_org_session", "organization_id", "session_id"),
+        CheckConstraint("candidate_id >= 1", name="cand_positive"),
+        CheckConstraint(
+            "decision IN ('confirmed', 'rejected', 'recovered', 'pending', 'timeout')",
+            name="decision_valid",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    organization_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+    candidate_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    interrupted_generation_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    decision: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    onset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    pause_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    pause_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    resume_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    resume_acknowledged: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    cancellation_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    playback_cleared: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false", default=False)
+    candidate_duration_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cancellation_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    recovery_latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    pause_to_resume_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    event_metadata: Mapped[dict[str, Any]] = mapped_column(
+        "metadata", JSONB, nullable=False, server_default=text("'{}'::jsonb"), default=dict
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

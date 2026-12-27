@@ -32,8 +32,12 @@ from starlette.websockets import WebSocketState
 
 from app.auth import AuthError, AuthenticatedUser, JWTVerifier
 from app.config import Settings
-from app.db.models import Agent, Organization
-from app.db.session import DatabaseManager, set_transaction_identity
+from app.db.models import Agent, AgentTool, Document, Organization
+from app.db.session import (
+    DatabaseManager,
+    set_transaction_identity,
+    set_transaction_identity_and_agent,
+)
 from app.session_manager import (
     SessionLimitError,
     SessionManager,
@@ -41,6 +45,7 @@ from app.session_manager import (
 )
 from app.voice.agent_config import AgentConfig
 from app.voice.metrics import SessionMetrics
+from app.voice.telemetry import SessionTelemetryCollector
 from app.voice.serializer import (
     AUDIO_FRAMING,
     AUDIO_IN_SAMPLE_RATE,
@@ -297,11 +302,97 @@ async def _load_authorized_agent(
     return snapshot, None
 
 
+async def _load_session_bootstrap(
+    db: DatabaseManager,
+    user: AuthenticatedUser,
+    agent_id: uuid.UUID,
+    *,
+    load_knowledge: bool = True,
+    load_tools: bool = True,
+) -> tuple[AgentConfig | None, bool, set[str], dict[str, float], str | None]:
+    """Load agent snapshot, ready-doc flag, and enabled tools in ONE short DB transaction.
+
+    Consolidates 3 sequential remote round-trip transactions (6+ RTTs) into 1 transaction.
+    Always closes the DB session before returning so no connection is held during streaming.
+    """
+    timings: dict[str, float] = {}
+    if not db.is_configured:
+        return None, False, set(), timings, "database_unavailable"
+
+    t_start = time.perf_counter()
+    session_factory = db.session_factory()
+    async with session_factory() as session:
+        async with session.begin():
+            t_id = time.perf_counter()
+            timings["db_acquire_ms"] = round((t_id - t_start) * 1000.0, 2)
+            await set_transaction_identity_and_agent(session, user.user_id, agent_id)
+            t_agent = time.perf_counter()
+            timings["identity_ms"] = round((t_agent - t_id) * 1000.0, 2)
+
+            result = await session.execute(
+                select(Agent)
+                .join(Organization, Organization.id == Agent.organization_id)
+                .where(Agent.id == agent_id, Organization.owner_id == user.user_id)
+            )
+            agent = result.scalar_one_or_none()
+            t_after_agent = time.perf_counter()
+            timings["agent_load_ms"] = round((t_after_agent - t_agent) * 1000.0, 2)
+            if agent is None:
+                return None, False, set(), timings, "agent_not_found"
+            if not agent.is_active:
+                return None, False, set(), timings, "agent_inactive"
+            snapshot = AgentConfig(
+                agent_id=str(agent.id),
+                organization_id=str(agent.organization_id),
+                name=agent.name,
+                system_prompt=agent.system_prompt,
+                greeting_message=agent.greeting_message,
+                voice_id=agent.voice_id,
+            )
+
+            has_ready_docs = False
+            if load_knowledge:
+                t_k = time.perf_counter()
+                doc_row = (
+                    await session.execute(
+                        select(Document.id)
+                        .where(
+                            Document.organization_id == agent.organization_id,
+                            Document.agent_id == agent.id,
+                            Document.status == "ready",
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                has_ready_docs = doc_row is not None
+                timings["knowledge_config_ms"] = round((time.perf_counter() - t_k) * 1000.0, 2)
+
+            enabled_tools: set[str] = set()
+            if load_tools:
+                t_tool = time.perf_counter()
+                t_rows = (
+                    await session.execute(
+                        select(AgentTool.tool_name).where(
+                            AgentTool.organization_id == agent.organization_id,
+                            AgentTool.agent_id == agent.id,
+                            AgentTool.enabled.is_(True),
+                        )
+                    )
+                ).scalars().all()
+                enabled_tools = set(t_rows)
+                timings["tool_config_ms"] = round((time.perf_counter() - t_tool) * 1000.0, 2)
+
+    timings["db_bootstrap_ms"] = round((time.perf_counter() - t_start) * 1000.0, 2)
+    return snapshot, has_ready_docs, enabled_tools, timings, None
+
+
 async def _authenticate_websocket(
     websocket: WebSocket,
     settings: Settings,
-) -> tuple[AuthenticatedUser, AgentConfig] | None:
-    """Validate initial JSON auth frame, JWT, and agent ownership before allocating providers."""
+) -> tuple[AuthenticatedUser, AgentConfig, bool, set[str], dict[str, float]] | None:
+    """Validate initial JSON auth frame, JWT, and agent bootstrap before allocating providers."""
+    auth_started = time.perf_counter()
+    init_timings: dict[str, float] = {}
     try:
         async with asyncio.timeout(settings.ws_auth_timeout_seconds):
             message = await websocket.receive()
@@ -430,6 +521,7 @@ async def _authenticate_websocket(
         return None
 
     verifier: JWTVerifier = websocket.app.state.jwt_verifier
+    t_jwt = time.perf_counter()
     try:
         user = await verifier.verify_token(access_token.strip())
     except AuthError as exc:
@@ -447,14 +539,29 @@ async def _authenticate_websocket(
         close_code = WS_INTERNAL_ERROR if exc.status_code == 503 else WS_POLICY_VIOLATION
         await _close_ws_safe(websocket, code=close_code, reason=exc.code)
         return None
+    init_timings["jwt_verify_ms"] = round((time.perf_counter() - t_jwt) * 1000.0, 2)
 
-    agent_loader: Callable[
+    custom_loader: Callable[
         [DatabaseManager, AuthenticatedUser, uuid.UUID],
         Awaitable[tuple[AgentConfig | None, str | None]],
-    ] = getattr(websocket.app.state, "agent_loader", _load_authorized_agent)
+    ] | None = getattr(websocket.app.state, "agent_loader", None)
     db: DatabaseManager = websocket.app.state.db
+    has_ready_docs = False
+    enabled_tools: set[str] = set()
     try:
-        agent_config, err_code = await agent_loader(db, user, agent_id)
+        if custom_loader is not None:
+            agent_config, err_code = await custom_loader(db, user, agent_id)
+        else:
+            agent_config, has_ready_docs, enabled_tools, db_timings, err_code = (
+                await _load_session_bootstrap(
+                    db,
+                    user,
+                    agent_id,
+                    load_knowledge=getattr(websocket.app.state, "retriever", None) is not None,
+                    load_tools=True,
+                )
+            )
+            init_timings.update(db_timings)
     except Exception as exc:
         logger.error("ws_agent_load_error", extra={"exception_type": type(exc).__name__})
         await _send_json_safe(
@@ -491,7 +598,8 @@ async def _authenticate_websocket(
         await _close_ws_safe(websocket, code=close_code, reason=code)
         return None
 
-    return user, agent_config
+    init_timings["auth_ms"] = round((time.perf_counter() - auth_started) * 1000.0, 2)
+    return user, agent_config, has_ready_docs, enabled_tools, init_timings
 
 
 @router.websocket("/ws")
@@ -526,7 +634,7 @@ async def voice_websocket(websocket: WebSocket) -> None:
         auth_result = await _authenticate_websocket(websocket, settings)
     if auth_result is None:
         return
-    user, agent_config = auth_result
+    user, agent_config, bootstrapped_has_docs, bootstrapped_tools, init_timings = auth_result
 
     try:
         settings.validate_provider_credentials()
@@ -575,12 +683,40 @@ async def voice_websocket(websocket: WebSocket) -> None:
         ) as handle:
             session_id = handle.session_id
             released_session_id = session_id
-            metrics = SessionMetrics(session_id=session_id)
+            db_mgr_for_tel: DatabaseManager | None = getattr(websocket.app.state, "db", None)
+            telemetry: SessionTelemetryCollector | None = None
+            try:
+                session_uuid = uuid.UUID(session_id)
+                org_uuid_tel = uuid.UUID(agent_config.organization_id)
+                agent_uuid_tel = uuid.UUID(agent_config.agent_id)
+                if db_mgr_for_tel is not None and settings.enable_session_history and db_mgr_for_tel.is_configured:
+                    telemetry = SessionTelemetryCollector(
+                        session_id=session_uuid,
+                        organization_id=org_uuid_tel,
+                        agent_id=agent_uuid_tel,
+                        user_id=user.user_id,
+                        agent_name_snapshot=agent_config.name,
+                        voice_id_snapshot=agent_config.voice_id,
+                        db=db_mgr_for_tel,
+                        enabled=settings.enable_session_history,
+                        store_transcripts=settings.enable_transcript_storage,
+                        queue_max_size=settings.telemetry_queue_max_size,
+                        batch_size=settings.telemetry_batch_size,
+                        flush_interval_seconds=settings.telemetry_flush_interval_seconds,
+                        write_timeout_seconds=settings.telemetry_write_timeout_seconds,
+                        max_retries=settings.telemetry_max_retries,
+                    )
+                    telemetry.record_init_metrics(init_timings)
+                    telemetry.start()
+            except ValueError:
+                telemetry = None
+            metrics = SessionMetrics(session_id=session_id, telemetry=telemetry)
             metrics.log_event(
                 "session_initialization_started",
                 organization_id=agent_config.organization_id,
                 agent_id=agent_config.agent_id,
                 user_id=str(user.user_id),
+                **init_timings,
             )
             bundle: Any = None
             end_reason = "completed"
@@ -643,69 +779,43 @@ async def voice_websocket(websocket: WebSocket) -> None:
                 }
                 retriever = getattr(websocket.app.state, "retriever", None)
                 if retriever is not None and pipeline_factory is _build_default_pipeline:
-                    has_ready_docs = False
-                    try:
-                        has_ready_docs = await retriever.has_ready_documents(
-                            user_id=user.user_id,
-                            organization_id=uuid.UUID(agent_config.organization_id),
-                            agent_id=uuid.UUID(agent_config.agent_id),
-                        )
-                    except Exception:
-                        has_ready_docs = False
                     pipeline_kwargs["retriever"] = retriever
                     pipeline_kwargs["user_id"] = user.user_id
-                    pipeline_kwargs["has_ready_documents"] = has_ready_docs
+                    pipeline_kwargs["has_ready_documents"] = bootstrapped_has_docs
 
                 db_mgr: DatabaseManager | None = getattr(websocket.app.state, "db", None)
                 if (
                     db_mgr is not None
                     and db_mgr.is_configured
                     and pipeline_factory is _build_default_pipeline
+                    and bootstrapped_tools
                 ):
                     try:
-                        from app.db.models import AgentTool
-                        from app.db.session import set_transaction_identity_and_agent
                         from app.tools.confirmation import SessionToolMemory
                         from app.tools.execution import ToolExecutor
 
                         org_uuid = uuid.UUID(agent_config.organization_id)
                         agent_uuid = uuid.UUID(agent_config.agent_id)
-                        async with db_mgr.session_factory()() as tool_sess:
-                            async with tool_sess.begin():
-                                await set_transaction_identity_and_agent(
-                                    tool_sess, user.user_id, agent_uuid
-                                )
-                                t_rows = (
-                                    await tool_sess.execute(
-                                        select(AgentTool.tool_name).where(
-                                            AgentTool.organization_id == org_uuid,
-                                            AgentTool.agent_id == agent_uuid,
-                                            AgentTool.enabled.is_(True),
-                                        )
-                                    )
-                                ).scalars().all()
-                        enabled_tool_names = set(t_rows)
-                        if enabled_tool_names:
-                            tool_mem = SessionToolMemory(
-                                session_id=session_id,
-                                user_id=str(user.user_id),
-                                organization_id=agent_config.organization_id,
-                                agent_id=agent_config.agent_id,
-                                confirmation_ttl_seconds=settings.booking_confirmation_ttl_seconds,
-                            )
-                            pipeline_kwargs["tool_executor"] = ToolExecutor(
-                                db=db_mgr,
-                                user_id=user.user_id,
-                                organization_id=org_uuid,
-                                agent_id=agent_uuid,
-                                enabled_tools=enabled_tool_names,
-                                memory=tool_mem,
-                                metrics=metrics,
-                                timezone_name=settings.business_timezone,
-                                max_calls_per_turn=settings.tool_max_calls_per_turn,
-                                tool_timeout_seconds=settings.tool_timeout_seconds,
-                            )
-                            pipeline_kwargs["enabled_tools"] = enabled_tool_names
+                        tool_mem = SessionToolMemory(
+                            session_id=session_id,
+                            user_id=str(user.user_id),
+                            organization_id=agent_config.organization_id,
+                            agent_id=agent_config.agent_id,
+                            confirmation_ttl_seconds=settings.booking_confirmation_ttl_seconds,
+                        )
+                        pipeline_kwargs["tool_executor"] = ToolExecutor(
+                            db=db_mgr,
+                            user_id=user.user_id,
+                            organization_id=org_uuid,
+                            agent_id=agent_uuid,
+                            enabled_tools=set(bootstrapped_tools),
+                            memory=tool_mem,
+                            metrics=metrics,
+                            timezone_name=settings.business_timezone,
+                            max_calls_per_turn=settings.tool_max_calls_per_turn,
+                            tool_timeout_seconds=settings.tool_timeout_seconds,
+                        )
+                        pipeline_kwargs["enabled_tools"] = set(bootstrapped_tools)
                     except Exception as exc:
                         logger.warning(
                             "ws_tool_load_failed",
@@ -715,7 +825,7 @@ async def voice_websocket(websocket: WebSocket) -> None:
                             },
                         )
                 bundle = pipeline_factory(**pipeline_kwargs)
-                metrics.mark_pipeline_built()
+                pipeline_build_ms = metrics.mark_pipeline_built()
                 err_task = asyncio.create_task(_drain_errors())
                 background_tasks.add(err_task)
 
@@ -725,7 +835,15 @@ async def voice_websocket(websocket: WebSocket) -> None:
 
                 from pipecat.frames.frames import OutputTransportMessageUrgentFrame
 
-                metrics.mark_session_ready()
+                session_ready_ms = metrics.mark_session_ready()
+                if telemetry is not None:
+                    telemetry.record_init_metrics(
+                        {
+                            "pipeline_build_ms": pipeline_build_ms,
+                            "session_ready_ms": session_ready_ms,
+                        }
+                    )
+                    telemetry.mark_active()
                 await bundle.task.queue_frame(
                     OutputTransportMessageUrgentFrame(
                         message=make_control_event(
@@ -816,6 +934,17 @@ async def voice_websocket(websocket: WebSocket) -> None:
                 # Release capacity only after cleanup completes, but before notifying
                 # the client with session_end so immediate reconnects never see server_busy.
                 await manager.release(session_id)
+                if telemetry is not None:
+                    try:
+                        await asyncio.wait_for(
+                            telemetry.finalize(end_reason=end_reason, metrics=metrics),
+                            timeout=settings.telemetry_write_timeout_seconds + 2.0,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "telemetry_finalize_error",
+                            extra={"session_id": session_id, "exception_type": type(exc).__name__},
+                        )
                 if cancelled_during_cleanup is None:
                     await _send_json_safe(
                         websocket,

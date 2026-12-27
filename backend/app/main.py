@@ -14,8 +14,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.analytics import router as analytics_router
 from app.api.documents import router as documents_router
 from app.api.platform import router as platform_router
+from app.api.sessions import router as sessions_router
 from app.api.tools import router as tools_router
 from app.api.voice import router as voice_router
 from app.auth import JWTVerifier
@@ -210,6 +212,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(platform_router)
     application.include_router(documents_router)
     application.include_router(tools_router)
+    application.include_router(sessions_router)
+    application.include_router(analytics_router)
     application.include_router(voice_router)
 
     @application.get("/health")

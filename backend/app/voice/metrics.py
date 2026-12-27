@@ -224,6 +224,8 @@ class SessionMetrics:
     _completed_turns: deque[dict[str, object]] = field(
         default_factory=lambda: deque(maxlen=MAX_COMPLETED_RECORDS)
     )
+    telemetry: Any = None
+    _interruption_state: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def completed_turns(self) -> list[dict[str, object]]:
@@ -271,6 +273,153 @@ class SessionMetrics:
             payload["duration_ms"] = duration_ms
         payload.update(extra)
         logger.info("voice_metric", extra=payload)
+        if self.telemetry is not None:
+            self._forward_to_telemetry(event, turn_id=turn_id, generation_id=generation_id, duration_ms=duration_ms, extra=extra)
+
+    def _forward_to_telemetry(
+        self,
+        event: str,
+        *,
+        turn_id: int | None,
+        generation_id: int | None,
+        duration_ms: float | None,
+        extra: dict[str, object],
+    ) -> None:
+        """Forward structured lifecycle events to non-blocking SessionTelemetryCollector."""
+        tel = self.telemetry
+        try:
+            if event in ("provider_failure", "session_failure_reason"):
+                tel.record_error()
+            elif event == "user_turn_committed" and turn_id is not None:
+                tel.record_turn(turn_id=turn_id, status="pending")
+            elif event == "user_turn_suppressed" and turn_id is not None:
+                tel.record_turn(turn_id=turn_id, status="suppressed", resolution_reason=str(extra.get("reason") or "suppressed"))
+            elif event == "user_turn_abandoned" and turn_id is not None:
+                tel.record_turn(turn_id=turn_id, status="abandoned", resolution_reason=str(extra.get("reason") or "abandoned"))
+            elif event == "user_turn_cancelled" and turn_id is not None:
+                tel.record_turn(turn_id=turn_id, status="cancelled", resolution_reason=str(extra.get("reason") or "cancelled"))
+            elif event == "retrieval_completed":
+                key = f"t{turn_id or 0}_g{generation_id or 0}_completed"
+                tel.record_retrieval(
+                    event_key=key,
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    status="completed",
+                    strategy=str(extra.get("strategy") or "hybrid_rrf"),
+                    evidence_status=str(extra.get("evidence_status")) if extra.get("evidence_status") is not None else None,
+                    embedding_ms=extra.get("query_embedding_ms"),  # type: ignore[arg-type]
+                    vector_search_ms=extra.get("vector_search_ms"),  # type: ignore[arg-type]
+                    fts_search_ms=extra.get("full_text_search_ms"),  # type: ignore[arg-type]
+                    fusion_ms=extra.get("fusion_ms"),  # type: ignore[arg-type]
+                    total_ms=duration_ms if duration_ms is not None else extra.get("retrieval_total_ms"),  # type: ignore[arg-type]
+                    candidate_count=int(extra.get("semantic_candidates") or 0) + int(extra.get("fts_candidates") or 0),  # type: ignore[arg-type]
+                    selected_count=int(extra.get("selected_count") or extra.get("chunk_count") or 0),  # type: ignore[arg-type]
+                    sources=extra.get("sources") if isinstance(extra.get("sources"), list) else None,
+                )
+            elif event == "retrieval_skipped":
+                key = f"t{turn_id or 0}_g{generation_id or 0}_skipped"
+                tel.record_retrieval(
+                    event_key=key,
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    status="skipped",
+                    reason=str(extra.get("reason") or "skipped"),
+                )
+            elif event == "retrieval_cleanup_completed" and extra.get("cancelled"):
+                key = f"t{turn_id or 0}_g{generation_id or 0}_cancelled"
+                tel.record_retrieval(
+                    event_key=key,
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    status="cancelled",
+                    total_ms=duration_ms,
+                    cancel_to_cleanup_ms=extra.get("cancel_to_cleanup_ms"),  # type: ignore[arg-type]
+                    reason="interrupted",
+                )
+            elif event == "tool_execution_completed":
+                tel.record_tool_event(
+                    execution_id=str(extra.get("tool_call_id") or f"t{turn_id}_g{generation_id}_{extra.get('tool_name')}"),
+                    tool_name=str(extra.get("tool_name") or "unknown"),
+                    execution_status="confirmation_required" if extra.get("result_status") == "confirmation_required" else "completed",
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    auth_duration_ms=extra.get("tool_auth_ms"),  # type: ignore[arg-type]
+                    execution_duration_ms=duration_ms,
+                    sanitized_summary=str(extra.get("result_status") or "completed"),
+                )
+            elif event in ("tool_execution_failed", "tool_authorization_failed"):
+                tel.record_tool_event(
+                    execution_id=str(extra.get("tool_call_id") or f"fail_t{turn_id}_g{generation_id}_{extra.get('tool_name')}"),
+                    tool_name=str(extra.get("tool_name") or "unknown"),
+                    execution_status="unauthorized" if event == "tool_authorization_failed" else "failed",
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    auth_duration_ms=extra.get("tool_auth_ms"),  # type: ignore[arg-type]
+                    execution_duration_ms=duration_ms,
+                    error_code=str(extra.get("reason") or extra.get("exception_type") or "failed"),
+                )
+            elif event == "booking_confirmation_resolved":
+                raw_outcome = str(extra.get("outcome") or "completed")
+                status_map = {
+                    "booked": "booking_committed",
+                    "idempotent_replay": "idempotent_replay",
+                    "declined": "confirmation_declined",
+                    "slot_conflict": "slot_conflict",
+                    "outcome_unknown": "outcome_unknown",
+                    "expired": "expired",
+                }
+                tel.record_tool_event(
+                    execution_id=str(extra.get("confirmation_id") or f"book_t{turn_id}_g{generation_id}"),
+                    tool_name="book_appointment",
+                    execution_status=status_map.get(raw_outcome, "completed"),
+                    confirmation_status=raw_outcome,
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    booking_reference=str(extra.get("booking_reference")) if extra.get("booking_reference") else None,
+                    execution_duration_ms=duration_ms,
+                    sanitized_summary=f"Booking {raw_outcome}",
+                    error_code=str(extra.get("error_code")) if extra.get("error_code") else None,
+                )
+            elif event in (
+                "playback_pause_requested",
+                "playback_pause_confirmed",
+                "playback_resume_requested",
+                "playback_resumed",
+                "generation_invalidated",
+            ):
+                raw_cand = extra.get("candidate_id")
+                if isinstance(raw_cand, int) and raw_cand >= 1:
+                    st = self._interruption_state.setdefault(raw_cand, {"decision": "pending"})
+                    if generation_id is not None:
+                        st["interrupted_generation_id"] = generation_id
+                    if event == "playback_pause_requested":
+                        st["pause_requested"] = True
+                    elif event == "playback_pause_confirmed":
+                        st["pause_acknowledged"] = True
+                    elif event == "playback_resume_requested":
+                        st["resume_requested"] = True
+                        st["decision"] = "recovered"
+                    elif event == "playback_resumed":
+                        st["resume_acknowledged"] = True
+                        st["decision"] = "recovered"
+                    elif event == "generation_invalidated":
+                        st["cancellation_requested"] = True
+                        st["decision"] = "confirmed"
+                        st["reason"] = str(extra.get("interruption_reason") or "confirmed")
+                    tel.record_interruption(
+                        candidate_id=raw_cand,
+                        interrupted_generation_id=st.get("interrupted_generation_id"),
+                        decision=st.get("decision", "pending"),
+                        reason=st.get("reason") or (str(extra.get("reason")) if extra.get("reason") else None),
+                        pause_requested=bool(st.get("pause_requested")),
+                        pause_acknowledged=bool(st.get("pause_acknowledged")),
+                        resume_requested=bool(st.get("resume_requested")),
+                        resume_acknowledged=bool(st.get("resume_acknowledged")),
+                        cancellation_requested=bool(st.get("cancellation_requested")),
+                        playback_cleared=bool(st.get("playback_cleared")),
+                    )
+        except Exception:
+            pass
 
     def log_event(
         self,

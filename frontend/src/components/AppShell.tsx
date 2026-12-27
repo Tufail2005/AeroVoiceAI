@@ -5,6 +5,14 @@ import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { useAuth } from "@/components/AuthProvider";
 
+const NAV_ITEMS = [
+  { href: "/dashboard", label: "Overview" },
+  { href: "/agents", label: "Agents" },
+  { href: "/playground", label: "Playground" },
+  { href: "/sessions", label: "Sessions" },
+  { href: "/analytics", label: "Analytics" },
+];
+
 export function AppShell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
@@ -23,6 +31,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [orgName, setOrgName] = useState("");
   const [orgSubmitting, setOrgSubmitting] = useState(false);
   const [orgError, setOrgError] = useState<string | null>(null);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   useEffect(() => {
     if (!loading && configured && !session) {
@@ -31,6 +40,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   }, [loading, configured, session, router]);
 
   const handleSignOut = async () => {
+    setMobileMenuOpen(false);
     await signOut();
     router.replace("/login");
   };
@@ -78,64 +88,117 @@ export function AppShell({ children }: { children: ReactNode }) {
     );
   }
 
-  const navItems = [
-    { href: "/agents", label: "Agents" },
-    { href: "/playground", label: "Playground" },
-  ];
+  const isNavActive = (href: string) =>
+    pathname === href || pathname.startsWith(`${href}/`);
 
   return (
-    <div className="min-h-screen bg-gray-950 text-white flex flex-col">
-      <header className="border-b border-gray-800 bg-gray-900/90 backdrop-blur sticky top-0 z-10">
-        <div className="max-w-6xl mx-auto px-3 sm:px-6 h-16 flex items-center justify-between gap-2 sm:gap-4">
-          <div className="flex items-center gap-2 sm:gap-6 min-w-0">
-            <Link
-              href="/agents"
-              className="text-sm sm:text-lg font-bold font-mono bg-linear-to-r from-blue-400 to-emerald-400 bg-clip-text text-transparent shrink-0 focus:outline-none focus:ring-2 focus:ring-blue-400 rounded"
-            >
-              AeroVoiceAI
-            </Link>
-            <nav aria-label="Main navigation" className="flex items-center gap-0.5 sm:gap-1">
-              {navItems.map((item) => {
-                const active =
-                  pathname === item.href || pathname.startsWith(`${item.href}/`);
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className={`px-2 sm:px-3 py-1.5 rounded-lg text-xs sm:text-sm font-medium transition-colors shrink-0 focus:outline-none focus:ring-2 focus:ring-blue-400 ${
-                      active
-                        ? "bg-gray-800 text-white"
-                        : "text-gray-400 hover:text-white hover:bg-gray-800/60"
-                    }`}
-                  >
-                    {item.label}
-                  </Link>
-                );
-              })}
-            </nav>
-          </div>
+    <div className="min-h-screen bg-gray-950 text-white flex flex-col lg:flex-row">
+      {/* Desktop sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:shrink-0 border-r border-gray-800 bg-gray-900/70 sticky top-0 h-screen">
+        <div className="h-16 px-5 flex items-center border-b border-gray-800">
+          <Link
+            href="/dashboard"
+            className="text-base font-bold font-mono tracking-tight text-white focus:outline-none focus:ring-2 focus:ring-blue-400 rounded"
+          >
+            AeroVoice<span className="text-blue-400">AI</span>
+          </Link>
+        </div>
 
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="hidden sm:flex flex-col items-end leading-tight min-w-0">
-              <span className="text-xs font-medium text-gray-200 truncate max-w-48">
-                {organization?.name ?? "No organization"}
-              </span>
-              <span className="text-[11px] text-gray-400 truncate max-w-48">
+        <nav aria-label="Main navigation" className="flex-1 p-3 space-y-1">
+          {NAV_ITEMS.map((item) => {
+            const active = isNavActive(item.href);
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                className={`flex items-center px-3 py-2 rounded-lg text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-blue-400 ${
+                  active
+                    ? "bg-gray-800 text-white border border-gray-700"
+                    : "text-gray-400 hover:text-white hover:bg-gray-800/50 border border-transparent"
+                }`}
+              >
+                {item.label}
+              </Link>
+            );
+          })}
+        </nav>
+
+        <div className="p-4 border-t border-gray-800 space-y-3">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-gray-200 truncate">
+              {organization?.name ?? "No organization"}
+            </p>
+            <p className="text-[11px] text-gray-400 truncate">
+              {user?.email ?? "Signed in"}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleSignOut}
+            className="w-full px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-700 text-gray-300 hover:bg-gray-800 hover:text-white transition-colors focus:outline-none focus:ring-2 focus:ring-blue-400"
+          >
+            Sign out
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile top bar */}
+      <header className="lg:hidden border-b border-gray-800 bg-gray-900/95 backdrop-blur sticky top-0 z-20">
+        <div className="px-4 h-14 flex items-center justify-between gap-2">
+          <Link
+            href="/dashboard"
+            className="text-sm font-bold font-mono text-white shrink-0 focus:outline-none focus:ring-2 focus:ring-blue-400 rounded"
+          >
+            AeroVoice<span className="text-blue-400">AI</span>
+          </Link>
+          <button
+            type="button"
+            aria-label="Toggle navigation menu"
+            aria-expanded={mobileMenuOpen}
+            onClick={() => setMobileMenuOpen((v) => !v)}
+            className="px-2.5 py-1.5 rounded-lg text-xs font-medium border border-gray-700 text-gray-200 hover:bg-gray-800 focus:outline-none focus:ring-2 focus:ring-blue-400"
+          >
+            {mobileMenuOpen ? "Close" : "Menu"}
+          </button>
+        </div>
+
+        {mobileMenuOpen && (
+          <nav
+            aria-label="Mobile navigation"
+            className="border-t border-gray-800 bg-gray-900 px-3 py-3 space-y-1"
+          >
+            {NAV_ITEMS.map((item) => {
+              const active = isNavActive(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={`block px-3 py-2 rounded-lg text-sm font-medium ${
+                    active ? "bg-gray-800 text-white" : "text-gray-300 hover:bg-gray-800/60"
+                  }`}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
+            <div className="pt-2 mt-2 border-t border-gray-800 flex items-center justify-between gap-2 px-3">
+              <span className="text-xs text-gray-400 truncate">
                 {user?.email ?? "Signed in"}
               </span>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="px-2.5 py-1 rounded text-xs border border-gray-700 text-gray-200 hover:bg-gray-800 shrink-0"
+              >
+                Sign out
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium border border-gray-700 text-gray-300 hover:bg-gray-800 hover:text-white transition-colors shrink-0 focus:outline-none focus:ring-2 focus:ring-blue-400"
-            >
-              Sign out
-            </button>
-          </div>
-        </div>
+          </nav>
+        )}
       </header>
 
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-8">
+      <main className="flex-1 min-w-0 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
         {profileError && (
           <div
             role="alert"

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useVoiceSession } from "@/hooks/useVoiceSession";
 import type {
@@ -74,6 +75,7 @@ export default function VoiceClient({
     toggleMute,
   } = useVoiceSession({ accessToken, agentId });
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
+  const [showDiagnostics, setShowDiagnostics] = useState(false);
   const sourceKey = (genId: number) => `${agentId ?? "none"}:${genId}`;
 
   const toggleSources = (genId: number) => {
@@ -264,6 +266,35 @@ export default function VoiceClient({
         </div>
       )}
 
+      {/* Optional compact live diagnostics panel */}
+      {showDiagnostics && (
+        <aside
+          aria-label="Live session diagnostics"
+          className="rounded-xl border border-gray-800 bg-gray-950/90 p-3 text-[11px] font-mono text-gray-300 grid grid-cols-2 sm:grid-cols-4 gap-2"
+        >
+          <div>
+            <span className="text-gray-500 block">State</span>
+            <span className="text-white">{connectionState}</span>
+          </div>
+          <div>
+            <span className="text-gray-500 block">Agent</span>
+            <span className="text-white truncate block">{assistantLabel}</span>
+          </div>
+          <div>
+            <span className="text-gray-500 block">Activity</span>
+            <span className="text-white">
+              {isSpeaking ? "speaking" : isProcessing ? "processing" : isListening ? "listening" : "idle"}
+            </span>
+          </div>
+          <div>
+            <span className="text-gray-500 block">RAG / Tool Refs</span>
+            <span className="text-white">
+              {Object.keys(knowledgeByGeneration).length} / {Object.values(toolsByGeneration).flat().length}
+            </span>
+          </div>
+        </aside>
+      )}
+
       {/* Error banner */}
       {errorMessage && (
         <div
@@ -330,6 +361,21 @@ export default function VoiceClient({
 
       {/* Controls */}
       <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
+        <button
+          type="button"
+          onClick={() => setShowDiagnostics((v) => !v)}
+          className="px-3 py-2 rounded-xl border border-gray-700 bg-gray-900 hover:bg-gray-800 text-xs font-medium text-gray-300 transition-colors"
+        >
+          {showDiagnostics ? "Hide Diagnostics" : "Live Diagnostics"}
+        </button>
+        {!isActive && transcripts.length > 0 && (
+          <Link
+            href="/sessions"
+            className="px-3 py-2 rounded-xl border border-blue-500/40 bg-blue-950/30 hover:bg-blue-900/40 text-xs font-medium text-blue-300 transition-colors"
+          >
+            Open Session History
+          </Link>
+        )}
         {!isActive ? (
           <button
             type="button"
