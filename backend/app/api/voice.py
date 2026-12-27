@@ -239,7 +239,13 @@ async def _cleanup_bundle(
             },
         )
     finally:
-        # Release conversation history and cancel any pending TurnSense timer immediately.
+        # Release conversation history, tool memory, and cancel any pending TurnSense timer immediately.
+        tm = getattr(bundle, "tool_memory", None)
+        if tm is not None:
+            try:
+                tm.clear()
+            except Exception:
+                pass
         ts = getattr(bundle, "turnsense", None)
         if ts is not None:
             try:
@@ -649,6 +655,65 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     pipeline_kwargs["retriever"] = retriever
                     pipeline_kwargs["user_id"] = user.user_id
                     pipeline_kwargs["has_ready_documents"] = has_ready_docs
+
+                db_mgr: DatabaseManager | None = getattr(websocket.app.state, "db", None)
+                if (
+                    db_mgr is not None
+                    and db_mgr.is_configured
+                    and pipeline_factory is _build_default_pipeline
+                ):
+                    try:
+                        from app.db.models import AgentTool
+                        from app.db.session import set_transaction_identity_and_agent
+                        from app.tools.confirmation import SessionToolMemory
+                        from app.tools.execution import ToolExecutor
+
+                        org_uuid = uuid.UUID(agent_config.organization_id)
+                        agent_uuid = uuid.UUID(agent_config.agent_id)
+                        async with db_mgr.session_factory()() as tool_sess:
+                            async with tool_sess.begin():
+                                await set_transaction_identity_and_agent(
+                                    tool_sess, user.user_id, agent_uuid
+                                )
+                                t_rows = (
+                                    await tool_sess.execute(
+                                        select(AgentTool.tool_name).where(
+                                            AgentTool.organization_id == org_uuid,
+                                            AgentTool.agent_id == agent_uuid,
+                                            AgentTool.enabled.is_(True),
+                                        )
+                                    )
+                                ).scalars().all()
+                        enabled_tool_names = set(t_rows)
+                        if enabled_tool_names:
+                            tool_mem = SessionToolMemory(
+                                session_id=session_id,
+                                user_id=str(user.user_id),
+                                organization_id=agent_config.organization_id,
+                                agent_id=agent_config.agent_id,
+                                confirmation_ttl_seconds=settings.booking_confirmation_ttl_seconds,
+                            )
+                            pipeline_kwargs["tool_executor"] = ToolExecutor(
+                                db=db_mgr,
+                                user_id=user.user_id,
+                                organization_id=org_uuid,
+                                agent_id=agent_uuid,
+                                enabled_tools=enabled_tool_names,
+                                memory=tool_mem,
+                                metrics=metrics,
+                                timezone_name=settings.business_timezone,
+                                max_calls_per_turn=settings.tool_max_calls_per_turn,
+                                tool_timeout_seconds=settings.tool_timeout_seconds,
+                            )
+                            pipeline_kwargs["enabled_tools"] = enabled_tool_names
+                    except Exception as exc:
+                        logger.warning(
+                            "ws_tool_load_failed",
+                            extra={
+                                "session_id": session_id,
+                                "exception_type": type(exc).__name__,
+                            },
+                        )
                 bundle = pipeline_factory(**pipeline_kwargs)
                 metrics.mark_pipeline_built()
                 err_task = asyncio.create_task(_drain_errors())

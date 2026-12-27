@@ -236,4 +236,89 @@ export const api = {
     apiRequest<void>(`/api/agents/${agentId}/documents/${documentId}`, token, {
       method: "DELETE",
     }),
+  listAgentTools: (token: string, agentId: string) =>
+    apiRequest<AgentToolState[]>(`/api/agents/${agentId}/tools`, token),
+  updateAgentTools: (
+    token: string,
+    agentId: string,
+    enabledTools: string[],
+  ) =>
+    apiRequest<AgentToolState[]>(`/api/agents/${agentId}/tools`, token, {
+      method: "PUT",
+      body: JSON.stringify({ enabled_tools: enabledTools }),
+    }),
+  seedAgentBusinessData: (
+    token: string,
+    agentId: string,
+    domain: "dental" | "real_estate" | "both",
+  ) =>
+    apiRequest<DemoSeedResult>(
+      `/api/agents/${agentId}/business-data/seed`,
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify({ domain }),
+      },
+    ),
+  getAgentBusinessData: (token: string, agentId: string) =>
+    apiRequest<AgentBusinessData>(
+      `/api/agents/${agentId}/business-data`,
+      token,
+    ),
 };
+
+export interface AgentToolState {
+  tool_name: string;
+  display_name: string;
+  description: string;
+  domain: "dental" | "real_estate";
+  classification: "read_only" | "prepares_write" | "confirmation_required";
+  requires_tools: string[];
+  llm_callable: boolean;
+  enabled: boolean;
+}
+
+export interface DemoSeedResult {
+  agent_id: string;
+  domain: string;
+  slots_created: number;
+  slots_existing: number;
+  properties_created: number;
+  properties_existing: number;
+}
+
+export interface BusinessSlotSummary {
+  id: string;
+  provider_name: string;
+  service_name: string;
+  starts_at: string;
+  ends_at: string;
+  local_date: string;
+  local_time: string;
+  status: "available" | "booked" | "inactive";
+  booking_reference: string | null;
+}
+
+export interface BusinessPropertySummary {
+  id: string;
+  listing_reference: string;
+  title: string;
+  property_type: string;
+  location: string;
+  city: string;
+  bedrooms: number;
+  bathrooms: number;
+  area_sqft: number;
+  price_inr: number;
+  price_spoken: string;
+  furnishing_status: string;
+  amenities: string[];
+  availability_status: string;
+}
+
+export interface AgentBusinessData {
+  agent_id: string;
+  timezone: string;
+  slots: BusinessSlotSummary[];
+  properties: BusinessPropertySummary[];
+}

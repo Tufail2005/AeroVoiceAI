@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.documents import router as documents_router
 from app.api.platform import router as platform_router
+from app.api.tools import router as tools_router
 from app.api.voice import router as voice_router
 from app.auth import JWTVerifier
 from app.config import Settings, get_settings
@@ -208,6 +209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(platform_router)
     application.include_router(documents_router)
+    application.include_router(tools_router)
     application.include_router(voice_router)
 
     @application.get("/health")

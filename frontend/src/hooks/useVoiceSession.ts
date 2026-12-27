@@ -10,6 +10,7 @@ import {
   AUDIO_FRAMING,
   GRACEFUL_DISCONNECT_TIMEOUT_MS,
   MAX_WS_BUFFERED_BYTES,
+  applyToolExecutionEvent,
   applyTranscriptEvent,
   createConnectionLifecycle,
   devLog,
@@ -19,6 +20,7 @@ import {
   parseServerEvent,
   type ConnectionState,
   type KnowledgeSourcesEvent,
+  type ToolExecutionEvent,
   type TranscriptEntry,
 } from "@/lib/voice/protocol";
 
@@ -35,6 +37,7 @@ export interface VoiceSessionState {
   isSpeaking: boolean;
   transcripts: TranscriptEntry[];
   knowledgeByGeneration: Record<number, KnowledgeSourcesEvent>;
+  toolsByGeneration: Record<number, ToolExecutionEvent[]>;
   errorMessage: string | null;
   sessionId: string | null;
   elapsedSeconds: number;
@@ -75,6 +78,9 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
   const [transcripts, setTranscripts] = useState<TranscriptEntry[]>([]);
   const [knowledgeByGeneration, setKnowledgeByGeneration] = useState<
     Record<number, KnowledgeSourcesEvent>
+  >({});
+  const [toolsByGeneration, setToolsByGeneration] = useState<
+    Record<number, ToolExecutionEvent[]>
   >({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -412,6 +418,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     setErrorMessage(null);
     setTranscripts([]);
     setKnowledgeByGeneration({});
+    setToolsByGeneration({});
     setElapsedSeconds(0);
     setIsProcessing(false);
     setIsSpeaking(false);
@@ -879,6 +886,16 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           }));
           break;
         }
+        case "tool_started":
+        case "tool_completed":
+        case "tool_failed":
+        case "confirmation_required":
+        case "confirmation_resolved": {
+          setToolsByGeneration((prev) =>
+            applyToolExecutionEvent(prev, parsed, activeSessionIdRef.current),
+          );
+          break;
+        }
         case "turn_completed": {
           if (parsed.session_id !== activeSessionIdRef.current) return;
           setIsProcessing(false);
@@ -956,6 +973,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     prevAgentIdRef.current = agentId;
     if (agentChanged) {
       setKnowledgeByGeneration({});
+      setToolsByGeneration({});
       setTranscripts([]);
     }
     const state = connectionStateRef.current;
@@ -990,6 +1008,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     isSpeaking,
     transcripts,
     knowledgeByGeneration,
+    toolsByGeneration,
     errorMessage,
     sessionId,
     elapsedSeconds,

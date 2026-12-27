@@ -55,6 +55,11 @@ ALLOWED_SERVER_EVENTS = frozenset(
         "playback_resume",
         "interruption",
         "knowledge_sources",
+        "tool_started",
+        "tool_completed",
+        "tool_failed",
+        "confirmation_required",
+        "confirmation_resolved",
         "error",
         "session_end",
     }

@@ -234,6 +234,33 @@ export interface KnowledgeSourcesEvent {
   sources: KnowledgeSource[];
 }
 
+export interface ToolExecutionEvent {
+  type:
+    | "tool_started"
+    | "tool_completed"
+    | "tool_failed"
+    | "confirmation_required"
+    | "confirmation_resolved";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+  tool_call_id?: string;
+  tool_display_name: string;
+  status: string;
+  duration_ms?: number;
+  summary?: string;
+  booking_reference?: string | null;
+  confirmation_state?: string;
+  confirmation?: {
+    confirmation_id?: string;
+    service_name?: string;
+    provider_name?: string;
+    local_date?: string;
+    local_time?: string;
+    booking_reference?: string | null;
+  };
+}
+
 export interface SessionEndEvent {
   type: "session_end";
   session_id: string;
@@ -249,6 +276,7 @@ export type ServerEvent =
   | PlaybackResumeEvent
   | InterruptionEvent
   | KnowledgeSourcesEvent
+  | ToolExecutionEvent
   | ServerErrorEvent
   | SessionEndEvent;
 
@@ -494,6 +522,72 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         sources,
       };
     }
+    case "tool_started":
+    case "tool_completed":
+    case "tool_failed":
+    case "confirmation_required":
+    case "confirmation_resolved": {
+      if (typeof parsed.tool_display_name !== "string") {
+        return null;
+      }
+      const rawCfm = isObject(parsed.confirmation)
+        ? parsed.confirmation
+        : undefined;
+      return {
+        type: parsed.type,
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+        tool_call_id:
+          typeof parsed.tool_call_id === "string"
+            ? parsed.tool_call_id
+            : undefined,
+        tool_display_name: parsed.tool_display_name,
+        status: typeof parsed.status === "string" ? parsed.status : "running",
+        duration_ms:
+          typeof parsed.duration_ms === "number"
+            ? parsed.duration_ms
+            : undefined,
+        summary:
+          typeof parsed.summary === "string" ? parsed.summary : undefined,
+        booking_reference:
+          typeof parsed.booking_reference === "string"
+            ? parsed.booking_reference
+            : null,
+        confirmation_state:
+          typeof parsed.confirmation_state === "string"
+            ? parsed.confirmation_state
+            : undefined,
+        confirmation: rawCfm
+          ? {
+              confirmation_id:
+                typeof rawCfm.confirmation_id === "string"
+                  ? rawCfm.confirmation_id
+                  : undefined,
+              service_name:
+                typeof rawCfm.service_name === "string"
+                  ? rawCfm.service_name
+                  : undefined,
+              provider_name:
+                typeof rawCfm.provider_name === "string"
+                  ? rawCfm.provider_name
+                  : undefined,
+              local_date:
+                typeof rawCfm.local_date === "string"
+                  ? rawCfm.local_date
+                  : undefined,
+              local_time:
+                typeof rawCfm.local_time === "string"
+                  ? rawCfm.local_time
+                  : undefined,
+              booking_reference:
+                typeof rawCfm.booking_reference === "string"
+                  ? rawCfm.booking_reference
+                  : null,
+            }
+          : undefined,
+      };
+    }
     case "error": {
       if (typeof parsed.code !== "string" || typeof parsed.message !== "string") {
         return null;
@@ -583,6 +677,51 @@ export function applyTranscriptEvent(
     isFinal: event.is_final || existing.isFinal,
   };
   return updated;
+}
+
+/**
+ * Merge a validated tool execution or confirmation event into generation-scoped state.
+ * Rejects events from other sessions, missing generation IDs, and deduplicates by tool_call_id.
+ */
+export function applyToolExecutionEvent(
+  prev: Record<number, ToolExecutionEvent[]>,
+  event: ToolExecutionEvent,
+  activeSessionId: string | null,
+): Record<number, ToolExecutionEvent[]> {
+  if (!activeSessionId || event.session_id !== activeSessionId) {
+    return prev;
+  }
+  if (typeof event.generation_id !== "number") {
+    return prev;
+  }
+  const genId = event.generation_id;
+  const existing = prev[genId] ?? [];
+  const callId = event.tool_call_id;
+  const idx = callId
+    ? existing.findIndex((item) => item.tool_call_id === callId)
+    : -1;
+  if (idx >= 0) {
+    const current = existing[idx];
+    // Never regress a terminal booked/declined/failed confirmation with a stale duplicate.
+    if (
+      current.type === "confirmation_resolved" &&
+      event.type === "confirmation_resolved" &&
+      current.status === event.status &&
+      current.booking_reference === event.booking_reference
+    ) {
+      return prev;
+    }
+    if (
+      current.type === "confirmation_resolved" &&
+      event.type !== "confirmation_resolved"
+    ) {
+      return prev;
+    }
+    const nextList = existing.slice();
+    nextList[idx] = event;
+    return { ...prev, [genId]: nextList };
+  }
+  return { ...prev, [genId]: [...existing, event] };
 }
 
 /** Mark an active assistant transcript entry as interrupted so late deltas cannot mutate it. */

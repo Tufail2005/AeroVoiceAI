@@ -5,11 +5,12 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { AgentForm } from "@/components/AgentForm";
 import { AgentKnowledge } from "@/components/AgentKnowledge";
+import { AgentTools } from "@/components/AgentTools";
 import { AppShell } from "@/components/AppShell";
 import { useAuth } from "@/components/AuthProvider";
 import { api, type Agent, type AgentPayload, type VoiceOption } from "@/lib/api";
 
-type AgentTab = "configuration" | "knowledge";
+type AgentTab = "configuration" | "knowledge" | "tools";
 
 function EditAgentContent() {
   const router = useRouter();
@@ -109,6 +110,19 @@ function EditAgentContent() {
           >
             Knowledge
           </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "tools"}
+            onClick={() => setActiveTab("tools")}
+            className={`px-4 py-2.5 text-sm font-medium border-b-2 transition-colors ${
+              activeTab === "tools"
+                ? "border-blue-500 text-white"
+                : "border-transparent text-gray-400 hover:text-gray-200"
+            }`}
+          >
+            Tools
+          </button>
         </div>
       )}
 
@@ -150,8 +164,10 @@ function EditAgentContent() {
               onSubmit={handleSave}
               onCancel={() => router.push("/agents")}
             />
-          ) : accessToken ? (
+          ) : activeTab === "knowledge" && accessToken ? (
             <AgentKnowledge accessToken={accessToken} agentId={agent.id} />
+          ) : activeTab === "tools" && accessToken ? (
+            <AgentTools accessToken={accessToken} agentId={agent.id} />
           ) : null}
         </div>
       ) : null}

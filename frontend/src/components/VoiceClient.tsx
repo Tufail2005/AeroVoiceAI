@@ -2,7 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useVoiceSession } from "@/hooks/useVoiceSession";
-import type { ConnectionState, KnowledgeSourcesEvent } from "@/lib/voice/protocol";
+import type {
+  ConnectionState,
+  KnowledgeSourcesEvent,
+  ToolExecutionEvent,
+} from "@/lib/voice/protocol";
 
 export interface VoiceClientProps {
   accessToken?: string | null;
@@ -62,6 +66,7 @@ export default function VoiceClient({
     isSpeaking,
     transcripts,
     knowledgeByGeneration,
+    toolsByGeneration,
     errorMessage,
     elapsedSeconds,
     connect,
@@ -134,6 +139,53 @@ export default function VoiceClient({
       </div>
     );
   };
+
+  const renderToolEvents = (events: ToolExecutionEvent[]) => (
+    <div className="mt-1.5 max-w-[85%] flex flex-col gap-1.5">
+      {events.map((ev, idx) => {
+        const isConfirmReq = ev.type === "confirmation_required";
+        const isFailed =
+          ev.type === "tool_failed" ||
+          ev.status === "failed" ||
+          ev.status === "slot_conflict" ||
+          ev.status === "slot_unavailable";
+        const isBooked =
+          ev.type === "confirmation_resolved" && ev.status === "booked";
+        const cardStyle = isConfirmReq
+          ? "border-amber-500/40 bg-amber-950/30 text-amber-100"
+          : isFailed
+            ? "border-red-500/40 bg-red-950/30 text-red-100"
+            : isBooked
+              ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-100"
+              : "border-gray-700 bg-gray-900/90 text-gray-200";
+        return (
+          <div
+            key={`${ev.tool_call_id ?? ev.type}-${idx}`}
+            className={`rounded-xl border px-3 py-2 text-xs font-mono flex flex-col gap-0.5 ${cardStyle}`}
+          >
+            <span className="font-semibold">
+              {isConfirmReq
+                ? "Booking confirmation required"
+                : isBooked
+                  ? "Appointment confirmed"
+                  : ev.tool_display_name}
+            </span>
+            {ev.summary && <span className="text-[11px] opacity-90">{ev.summary}</span>}
+            {ev.booking_reference && !ev.summary?.includes(ev.booking_reference) && (
+              <span className="text-[11px] text-emerald-300">
+                Reference: {ev.booking_reference}
+              </span>
+            )}
+            {typeof ev.duration_ms === "number" && (
+              <span className="text-[10px] opacity-65">
+                Duration: {Math.round(ev.duration_ms)} ms
+              </span>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
@@ -258,6 +310,11 @@ export default function VoiceClient({
               >
                 {entry.text}
               </p>
+              {entry.role === "assistant" &&
+                typeof entry.generationId === "number" &&
+                toolsByGeneration[entry.generationId] &&
+                toolsByGeneration[entry.generationId].length > 0 &&
+                renderToolEvents(toolsByGeneration[entry.generationId])}
               {entry.role === "assistant" &&
                 typeof entry.generationId === "number" &&
                 knowledgeByGeneration[entry.generationId] &&

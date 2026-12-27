@@ -135,6 +135,14 @@ class Settings(BaseSettings):
     rag_max_chunk_tokens: int = Field(default=650, ge=200, le=2000)
     rag_defer_ingestion_during_call: bool = True
 
+    # Business tools configuration (Milestone 5)
+    business_timezone: str = "Asia/Kolkata"
+    enable_demo_seed: bool = True
+    tool_max_calls_per_turn: int = Field(default=3, ge=1, le=6)
+    tool_max_llm_passes_per_turn: int = Field(default=4, ge=2, le=8)
+    tool_timeout_seconds: float = Field(default=6.0, gt=0.5, le=20.0)
+    booking_confirmation_ttl_seconds: int = Field(default=120, ge=30, le=300)
+
     @field_validator(
         "deepgram_api_key",
         "groq_api_key",

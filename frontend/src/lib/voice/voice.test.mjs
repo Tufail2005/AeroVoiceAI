@@ -17,6 +17,7 @@ const {
   PCM_FRAME_SAMPLES,
   SESSION_READY_TIMEOUT_MS,
   WS_HANDSHAKE_TIMEOUT_MS,
+  applyToolExecutionEvent,
   applyTranscriptEvent,
   createConnectionLifecycle,
   mapErrorCodeToMessage,
@@ -836,4 +837,174 @@ test("PCMPlaybackManager blocks old resume after confirmed interruption and clea
   assert.equal(manager.isPaused, false);
   assert.equal(manager.retainedSamplesCount, 0);
   assert.equal(manager.activeNodeCount, 0);
+});
+
+// --- Milestone 5 business tool & booking confirmation event tests ---
+
+test("parseServerEvent validates tool_started, tool_completed, tool_failed, confirmation_required, and confirmation_resolved", () => {
+  assert.equal(
+    parseServerEvent(JSON.stringify({ type: "tool_started", session_id: "s-m5" })),
+    null,
+  );
+
+  const started = parseServerEvent(
+    JSON.stringify({
+      type: "tool_started",
+      session_id: "s-m5",
+      turn_id: 1,
+      generation_id: 2,
+      tool_call_id: "call_1",
+      tool_display_name: "Check appointment availability",
+      status: "running",
+    }),
+  );
+  assert.equal(started.type, "tool_started");
+  assert.equal(started.tool_call_id, "call_1");
+  assert.equal(started.status, "running");
+
+  const confirmReq = parseServerEvent(
+    JSON.stringify({
+      type: "confirmation_required",
+      session_id: "s-m5",
+      turn_id: 2,
+      generation_id: 3,
+      tool_call_id: "call_2",
+      tool_display_name: "Prepare appointment booking",
+      status: "confirmation_required",
+      summary: "General consultation · Monday, 28 December at 2:00 PM",
+      confirmation: {
+        confirmation_id: "cfm_abc",
+        service_name: "General consultation",
+        provider_name: "Dr. Priya Nair",
+        local_date: "Monday, 28 December",
+        local_time: "2:00 PM",
+        booking_reference: null,
+      },
+    }),
+  );
+  assert.equal(confirmReq.type, "confirmation_required");
+  assert.equal(confirmReq.confirmation.confirmation_id, "cfm_abc");
+  assert.equal(confirmReq.confirmation.service_name, "General consultation");
+
+  const booked = parseServerEvent(
+    JSON.stringify({
+      type: "confirmation_resolved",
+      session_id: "s-m5",
+      turn_id: 3,
+      generation_id: 4,
+      tool_call_id: "cfm_abc",
+      tool_display_name: "Confirm appointment booking",
+      status: "booked",
+      duration_ms: 142.5,
+      summary: "Reference: AV-7K3M9P",
+      booking_reference: "AV-7K3M9P",
+      confirmation_state: "completed",
+    }),
+  );
+  assert.equal(booked.type, "confirmation_resolved");
+  assert.equal(booked.status, "booked");
+  assert.equal(booked.booking_reference, "AV-7K3M9P");
+  assert.equal(booked.confirmation_state, "completed");
+
+  const declined = parseServerEvent(
+    JSON.stringify({
+      type: "confirmation_resolved",
+      session_id: "s-m5",
+      turn_id: 3,
+      generation_id: 5,
+      tool_call_id: "cfm_def",
+      tool_display_name: "Confirm appointment booking",
+      status: "declined",
+      summary: "Booking cancelled",
+      confirmation_state: "declined",
+    }),
+  );
+  assert.equal(declined.status, "declined");
+  assert.equal(declined.booking_reference, null);
+
+  const failed = parseServerEvent(
+    JSON.stringify({
+      type: "tool_failed",
+      session_id: "s-m5",
+      turn_id: 4,
+      generation_id: 6,
+      tool_call_id: "call_err",
+      tool_display_name: "Search properties",
+      status: "failed",
+      summary: "Lookup failed",
+      duration_ms: 55.2,
+    }),
+  );
+  assert.equal(failed.type, "tool_failed");
+  assert.equal(failed.status, "failed");
+});
+
+test("applyToolExecutionEvent enforces session scope, generation scope, deduplication, and terminal immutability", () => {
+  let state = {};
+  const started = {
+    type: "tool_started",
+    session_id: "s-m5",
+    generation_id: 2,
+    tool_call_id: "call_1",
+    tool_display_name: "Search properties",
+    status: "running",
+  };
+  const completed = {
+    ...started,
+    type: "tool_completed",
+    status: "found",
+    summary: "2 matching properties",
+    duration_ms: 91,
+  };
+
+  // Rejects wrong-session or missing-generation events
+  state = applyToolExecutionEvent(state, { ...started, session_id: "other" }, "s-m5");
+  assert.deepEqual(state, {});
+  state = applyToolExecutionEvent(state, { ...started, generation_id: undefined }, "s-m5");
+  assert.deepEqual(state, {});
+
+  // Updates in place by tool_call_id within generation
+  state = applyToolExecutionEvent(state, started, "s-m5");
+  assert.equal(state[2].length, 1);
+  assert.equal(state[2][0].status, "running");
+
+  state = applyToolExecutionEvent(state, completed, "s-m5");
+  assert.equal(state[2].length, 1);
+  assert.equal(state[2][0].status, "found");
+
+  // Terminal booked confirmation survives duplicate events & cannot regress
+  const booked = {
+    type: "confirmation_resolved",
+    session_id: "s-m5",
+    generation_id: 4,
+    tool_call_id: "cfm_1",
+    tool_display_name: "Confirm appointment booking",
+    status: "booked",
+    booking_reference: "AV-9X2K4P",
+    confirmation_state: "completed",
+  };
+  state = applyToolExecutionEvent(state, booked, "s-m5");
+  const afterDup = applyToolExecutionEvent(state, booked, "s-m5");
+  assert.equal(afterDup, state);
+  const afterRegress = applyToolExecutionEvent(
+    state,
+    { ...booked, type: "tool_started", status: "running" },
+    "s-m5",
+  );
+  assert.equal(afterRegress[4][0].status, "booked");
+  assert.equal(afterRegress[4][0].booking_reference, "AV-9X2K4P");
+
+  // Committed booking card stays visible even when the assistant transcript is interrupted
+  let transcripts = applyTranscriptEvent([], {
+    type: "transcript",
+    session_id: "s-m5",
+    turn_id: 4,
+    generation_id: 4,
+    role: "assistant",
+    text: "Your appointment is confirmed, reference ",
+    is_final: false,
+  });
+  transcripts = markTranscriptInterrupted(transcripts, "s-m5", 4);
+  assert.equal(transcripts[0].isInterrupted, true);
+  assert.equal(state[4][0].booking_reference, "AV-9X2K4P");
 });
