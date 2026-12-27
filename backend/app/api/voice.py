@@ -239,7 +239,13 @@ async def _cleanup_bundle(
             },
         )
     finally:
-        # Release conversation history from RAM immediately.
+        # Release conversation history and cancel any pending TurnSense timer immediately.
+        ts = getattr(bundle, "turnsense", None)
+        if ts is not None:
+            try:
+                ts.reset()
+            except Exception:
+                pass
         try:
             bundle.context.set_messages([])
         except Exception:
@@ -665,6 +671,8 @@ async def voice_websocket(websocket: WebSocket) -> None:
                             audio_in_sample_rate=AUDIO_IN_SAMPLE_RATE,
                             audio_out_sample_rate=AUDIO_OUT_SAMPLE_RATE,
                             interruption_enabled=settings.enable_interruption,
+                            turnsense_enabled=settings.enable_turnsense,
+                            smart_turn_enabled=settings.enable_smart_turn,
                             agent_id=agent_config.agent_id,
                             agent_name=agent_config.name,
                             voice_id=agent_config.voice_id,

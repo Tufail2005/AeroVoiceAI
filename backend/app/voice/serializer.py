@@ -51,6 +51,8 @@ ALLOWED_SERVER_EVENTS = frozenset(
         "transcript",
         "turn_started",
         "turn_completed",
+        "playback_pause",
+        "playback_resume",
         "interruption",
         "knowledge_sources",
         "error",
@@ -123,6 +125,9 @@ class PCMWebSocketSerializer(FrameSerializer):
         is_generation_valid: Callable[[int], bool] | None = None,
         on_end_session: Callable[[], None] | None = None,
         on_playback_completed: Callable[[int], None] | None = None,
+        on_playback_paused: Callable[[int, int | None], None] | None = None,
+        on_playback_resumed: Callable[[int, int | None], None] | None = None,
+        on_playback_cleared: Callable[[int, int | None], None] | None = None,
     ) -> None:
         super().__init__(
             params=FrameSerializer.InputParams(
@@ -142,6 +147,9 @@ class PCMWebSocketSerializer(FrameSerializer):
         self._is_generation_valid = is_generation_valid
         self._on_end_session = on_end_session
         self._on_playback_completed = on_playback_completed
+        self._on_playback_paused = on_playback_paused
+        self._on_playback_resumed = on_playback_resumed
+        self._on_playback_cleared = on_playback_cleared
 
     async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Convert allowlisted outbound Pipecat frames to framed PCM bytes or JSON text."""
@@ -230,6 +238,23 @@ class PCMWebSocketSerializer(FrameSerializer):
                 if isinstance(gen_id, int) and not isinstance(gen_id, bool) and gen_id > 0:
                     if self._on_playback_completed is not None:
                         self._on_playback_completed(gen_id)
+                return []
+            if msg_type in ("playback_paused", "playback_resumed", "playback_cleared"):
+                gen_id = payload.get("generation_id")
+                raw_cand = payload.get("candidate_id")
+                cand_id = (
+                    raw_cand
+                    if isinstance(raw_cand, int) and not isinstance(raw_cand, bool) and raw_cand > 0
+                    else None
+                )
+                if isinstance(gen_id, int) and not isinstance(gen_id, bool) and gen_id > 0:
+                    cb = {
+                        "playback_paused": self._on_playback_paused,
+                        "playback_resumed": self._on_playback_resumed,
+                        "playback_cleared": self._on_playback_cleared,
+                    }[msg_type]
+                    if cb is not None:
+                        cb(gen_id, cand_id)
                 return []
 
             self._report_error("unsupported_message", "Unsupported control message type.")

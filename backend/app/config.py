@@ -104,12 +104,17 @@ class Settings(BaseSettings):
 
     # Voice configuration
     enable_interruption: bool = False
+    enable_turnsense: bool = False
     enable_smart_turn: bool = False
     enable_vad: bool = False
     vad_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
     vad_start_secs: float = Field(default=0.20, ge=0.02, le=2.0)
     vad_stop_secs: float = Field(default=0.60, ge=0.1, le=5.0)
     vad_min_volume: float = Field(default=0.60, ge=0.0, le=1.0)
+    turnsense_candidate_timeout_ms: int = Field(default=350, ge=100, le=2000)
+    turnsense_pause_delay_ms: int = Field(default=300, ge=0, le=1000)
+    turnsense_max_pause_ms: int = Field(default=750, ge=200, le=3000)
+    turnsense_min_speech_ms: int = Field(default=150, ge=50, le=1000)
 
     # Resource & knowledge limits
     max_concurrent_sessions: int = Field(default=1, ge=1, le=100)

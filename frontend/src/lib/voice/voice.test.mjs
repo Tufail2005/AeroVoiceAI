@@ -721,3 +721,119 @@ test("parseServerEvent validates Milestone 3 knowledge_sources events", () => {
   assert.equal(evt.sources[0].page_start, 3);
   assert.equal(evt.sources[0].verified, false);
 });
+
+// --- Milestone 4 TurnSense reversible playback tests ---
+
+test("parseServerEvent validates Milestone 4 playback_pause and playback_resume events", () => {
+  const pause = parseServerEvent(
+    JSON.stringify({
+      type: "playback_pause",
+      session_id: "s-m4",
+      turn_id: 1,
+      generation_id: 2,
+      candidate_id: 5,
+      reason: "vad_speech_onset",
+    }),
+  );
+  assert.equal(pause.type, "playback_pause");
+  assert.equal(pause.generation_id, 2);
+  assert.equal(pause.candidate_id, 5);
+
+  const resume = parseServerEvent(
+    JSON.stringify({
+      type: "playback_resume",
+      session_id: "s-m4",
+      turn_id: 1,
+      generation_id: 2,
+      candidate_id: 5,
+      reason: "backchannel",
+    }),
+  );
+  assert.equal(resume.type, "playback_resume");
+  assert.equal(resume.candidate_id, 5);
+});
+
+test("PCMPlaybackManager pauses and resumes from exact cursor without replay or loss", () => {
+  const ctx = createFakeAudioContext();
+  const acks = [];
+  const states = [];
+  const manager = new PCMPlaybackManager({
+    onPlaybackStateChange: (p) => states.push(p),
+    onGenerationPlaybackCompleted: (g) => acks.push(g),
+  });
+  manager.attachContext(ctx);
+  manager.setSession("sess-m4");
+
+  // 2400 samples = 100 ms ramp so every sample index is uniquely identifiable.
+  const ramp = new Int16Array(2400);
+  for (let i = 0; i < ramp.length; i++) ramp[i] = i + 1;
+
+  assert.equal(manager.enqueue(ramp.buffer, "sess-m4", 1), true);
+  const firstNode = ctx.createdNodes[0];
+
+  // Advance clock 50 ms into the 100 ms chunk (1200 samples consumed).
+  ctx.currentTime = firstNode.startedAt + 0.05;
+  const paused = manager.pauseGeneration(1, 10);
+  assert.equal(paused.applied, true);
+  assert.equal(paused.stoppedNodes, 1);
+  assert.equal(firstNode.stopped, true);
+  assert.equal(manager.isPaused, true);
+  assert.equal(paused.retainedSamples, 1200);
+
+  // Incoming chunk + turn_completed while paused must buffer and defer ack.
+  const tail = new Int16Array(1200);
+  for (let i = 0; i < tail.length; i++) tail[i] = 3000 + i;
+  assert.equal(manager.enqueue(tail.buffer, "sess-m4", 1), true);
+  assert.equal(manager.retainedSamplesCount, 2400);
+  manager.markGenerationEndReceived(1);
+  assert.deepEqual(acks, []);
+
+  // Mismatched candidate resume is rejected.
+  assert.equal(manager.resumeGeneration(1, 999).applied, false);
+  assert.equal(manager.isPaused, true);
+
+  // Valid resume schedules exact unplayed samples only (starting at sample 1201).
+  const resumed = manager.resumeGeneration(1, 10);
+  assert.equal(resumed.applied, true);
+  assert.equal(resumed.resumedSamples, 2400);
+  assert.equal(resumed.scheduledNodes, 2);
+  const [resumedFirst, resumedSecond] = ctx.createdNodes.slice(-2);
+  const firstSampleVal = Math.round(resumedFirst.buffer.data[0] * 32767);
+  assert.equal(firstSampleVal, 1201);
+
+  // Ack fires exactly once only after both resumed nodes finish.
+  resumedFirst.onended();
+  assert.deepEqual(acks, []);
+  resumedSecond.onended();
+  assert.deepEqual(acks, [1]);
+});
+
+test("PCMPlaybackManager blocks old resume after confirmed interruption and clears on session change", () => {
+  const ctx = createFakeAudioContext();
+  const manager = new PCMPlaybackManager();
+  manager.attachContext(ctx);
+  manager.setSession("sess-race");
+
+  const chunk = new Int16Array(2400).fill(4096);
+  assert.equal(manager.enqueue(chunk.buffer, "sess-race", 1), true);
+  assert.equal(manager.pauseGeneration(1, 1).applied, true);
+
+  // Confirmed interruption clears paused buffer and cancels generation 1.
+  manager.handleInterruption(1);
+  assert.equal(manager.isPaused, false);
+  assert.equal(manager.retainedSamplesCount, 0);
+
+  // Late resume for cancelled generation 1 MUST be rejected.
+  assert.equal(manager.resumeGeneration(1, 1).applied, false);
+  assert.equal(manager.activeNodeCount, 0);
+
+  // Repeated pause/resume on new generation works cleanly and clears on session switch.
+  assert.equal(manager.enqueue(chunk.buffer, "sess-race", 2), true);
+  assert.equal(manager.pauseGeneration(2, 2).applied, true);
+  assert.equal(manager.resumeGeneration(2, 2).applied, true);
+  assert.equal(manager.pauseGeneration(2, 3).applied, true);
+  manager.setSession("sess-new");
+  assert.equal(manager.isPaused, false);
+  assert.equal(manager.retainedSamplesCount, 0);
+  assert.equal(manager.activeNodeCount, 0);
+});

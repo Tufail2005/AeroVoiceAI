@@ -2,7 +2,7 @@
 
 Real-time English voice assistant built with a Next.js frontend and a FastAPI + Pipecat streaming backend over WebSockets.
 
-> **Current status:** Milestones 1, 2, and 3 (English voice pipeline, Supabase Auth/RLS/agents, private document knowledge base, `pgvector` + GIN FTS hybrid RAG, `gemini-embedding-2` 768-d, Knowledge UI, source references, and evidence-aware grounding) are **complete locally** with live Supabase/Gemini/Groq/Deepgram, isolated Playwright, and real-workload Docker `512 MiB` / `0.1 vCPU` verification (`cgroup_peak=279.98 MiB`). See [docs/rag.md](docs/rag.md) and [docs/benchmarks/milestone-3.md](docs/benchmarks/milestone-3.md). **Milestone 4** is the next development target. Render deployment & region latency validation remain scheduled for **Milestone 7**. Milestone 1.4 (multilingual support) is **deferred**.
+> **Current status:** Milestones 1–4 are **complete locally**. **Milestone 4 (TurnSense)** — context-aware interruption decisions with `300 ms` delayed pause, reversible cursor-tracked browser playback recovery, adaptive English endpointing, Smart Turn V3 feasibility assessment (`ENABLE_SMART_TURN=false`), 51-scenario synthetic evaluation harness, separated retrieval cancellation metrics, isolated Playwright Chromium acknowledgement verification, and manual human microphone review — is complete locally. See [docs/turnsense.md](docs/turnsense.md) and [docs/benchmarks/milestone-4.md](docs/benchmarks/milestone-4.md). **Milestone 5** (business tools) is the next development target. Observed manual RAG latency, real-world acoustic/backchannel reliability, Render deployment, and region latency validation remain scheduled for **Milestone 7**. Milestone 1.4 (multilingual support) is **deferred**.
 
 ## Implemented Features
 
