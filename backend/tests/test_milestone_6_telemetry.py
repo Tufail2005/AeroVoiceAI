@@ -393,3 +393,49 @@ def test_init_metrics_accept_separate_server_boundaries():
     assert tel.init_metrics["session_ready_ms"] == 2533.1
     assert tel.init_metrics["session_ready_ms"] > tel.init_metrics["pipeline_build_ms"]
 
+
+def test_generation_and_interruption_utc_timestamps_populated():
+    tel = SessionTelemetryCollector(
+        session_id=uuid.uuid4(),
+        organization_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        agent_name_snapshot="Dental Demo",
+        voice_id_snapshot="aura-asteria-en",
+        db=_mock_db(),
+        enabled=True,
+        store_transcripts=True,
+    )
+    metrics = SessionMetrics(session_id=str(tel.session_id), telemetry=tel)
+    rec = metrics.start_generation(turn_id=1)
+    assert rec.started_wall_at is not None and rec.started_wall_at.tzinfo is not None
+    assert rec.ended_wall_at is None
+    metrics.invalidate_active_generation(reason="user_barge_in", generation_id=rec.generation_id)
+    assert rec.state == "interrupted"
+    assert rec.ended_wall_at is not None and rec.ended_wall_at.tzinfo is not None
+    assert rec.ended_wall_at >= rec.started_wall_at
+
+    metrics.log_event("playback_pause_requested", generation_id=rec.generation_id, candidate_id=7)
+    tel._ingest_final_metrics(metrics)
+
+    assert tel._queue is not None
+    drained = []
+    while not tel._queue.empty():
+        drained.append(tel._queue.get_nowait())
+    gen_ev = next(e for e in drained if e.kind == "generation")
+    assert gen_ev.payload["started_at"] is not None
+    assert gen_ev.payload["completed_at"] is not None
+    assert gen_ev.payload["completion_status"] == "interrupted"
+    int_ev = next(e for e in drained if e.kind == "interruption")
+    assert int_ev.payload["onset_at"] is not None and int_ev.payload["onset_at"].tzinfo is not None
+
+
+def test_analytics_overview_excludes_legacy_session_ready_ms_only_rows():
+    import inspect
+    from app.api.analytics import get_analytics_overview
+
+    src = inspect.getsource(get_analytics_overview)
+    assert "total_server_init_ms" in src
+    assert "COALESCE((vs.init_metrics->>'total_server_init_ms')" not in src
+
+

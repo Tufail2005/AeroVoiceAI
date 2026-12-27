@@ -97,11 +97,11 @@ async def get_analytics_overview(
                             COALESCE(SUM(vs.recovered_pauses), 0)::int AS recovered_pauses,
                             COUNT(*) FILTER (WHERE vs.rag_query_count > 0)::int AS sessions_with_rag,
                             COUNT(*) FILTER (WHERE vs.tool_execution_count > 0)::int AS sessions_with_tools,
-                            percentile_cont(0.5) WITHIN GROUP (ORDER BY COALESCE((vs.init_metrics->>'total_server_init_ms')::float, (vs.init_metrics->>'session_ready_ms')::float))
-                                FILTER (WHERE COALESCE(vs.init_metrics->>'total_server_init_ms', vs.init_metrics->>'session_ready_ms') IS NOT NULL) AS ready_p50_ms,
-                            percentile_cont(0.95) WITHIN GROUP (ORDER BY COALESCE((vs.init_metrics->>'total_server_init_ms')::float, (vs.init_metrics->>'session_ready_ms')::float))
-                                FILTER (WHERE COALESCE(vs.init_metrics->>'total_server_init_ms', vs.init_metrics->>'session_ready_ms') IS NOT NULL) AS ready_p95_ms,
-                            COUNT(*) FILTER (WHERE COALESCE(vs.init_metrics->>'total_server_init_ms', vs.init_metrics->>'session_ready_ms') IS NOT NULL)::int AS ready_sample_count
+                            percentile_cont(0.5) WITHIN GROUP (ORDER BY (vs.init_metrics->>'total_server_init_ms')::float)
+                                FILTER (WHERE vs.init_metrics ? 'total_server_init_ms' AND (vs.init_metrics->>'total_server_init_ms') IS NOT NULL) AS ready_p50_ms,
+                            percentile_cont(0.95) WITHIN GROUP (ORDER BY (vs.init_metrics->>'total_server_init_ms')::float)
+                                FILTER (WHERE vs.init_metrics ? 'total_server_init_ms' AND (vs.init_metrics->>'total_server_init_ms') IS NOT NULL) AS ready_p95_ms,
+                            COUNT(*) FILTER (WHERE vs.init_metrics ? 'total_server_init_ms' AND (vs.init_metrics->>'total_server_init_ms') IS NOT NULL)::int AS ready_sample_count
                         FROM voice_sessions vs
                         JOIN organizations o ON o.id = vs.organization_id
                         WHERE o.owner_id = :uid

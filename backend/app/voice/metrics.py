@@ -9,6 +9,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,8 @@ class GenerationRecord:
     browser_playback_completed_at: float | None = None
     completed_at: float | None = None
     cancelled_at: float | None = None
+    started_wall_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    ended_wall_at: datetime | None = None
     interruption_reason: str | None = None
     first_interim_during_assistant_at: float | None = None
     stt_latency_status: str = "unavailable_no_vad"
@@ -419,6 +422,7 @@ class SessionMetrics:
                 raw_cand = extra.get("candidate_id")
                 if isinstance(raw_cand, int) and raw_cand >= 1:
                     st = self._interruption_state.setdefault(raw_cand, {"decision": "pending"})
+                    st.setdefault("onset_at", datetime.now(UTC))
                     if generation_id is not None:
                         st["interrupted_generation_id"] = generation_id
                     if event == "playback_pause_requested":
@@ -450,6 +454,7 @@ class SessionMetrics:
                         interrupted_generation_id=st.get("interrupted_generation_id"),
                         decision=st.get("decision", "pending"),
                         reason=st.get("reason") or (str(extra.get("reason")) if extra.get("reason") else None),
+                        onset_at=st.get("onset_at"),
                         pause_requested=bool(st.get("pause_requested")),
                         pause_acknowledged=bool(st.get("pause_acknowledged")),
                         resume_requested=bool(st.get("resume_requested")),
@@ -660,6 +665,7 @@ class SessionMetrics:
         rec.browser_playback_completed_at = time.perf_counter()
         rec.state = "completed"
         rec.completed_at = rec.browser_playback_completed_at
+        rec.ended_wall_at = datetime.now(UTC)
         if self._active_llm_gen_id == rec.generation_id:
             self._active_llm_gen_id = None
         if self._active_tts_gen_id == rec.generation_id:
@@ -751,6 +757,7 @@ class SessionMetrics:
             return None
         rec.state = "interrupted"
         rec.cancelled_at = time.perf_counter()
+        rec.ended_wall_at = datetime.now(UTC)
         rec.interruption_reason = reason
         self._min_valid_generation_id = max(
             self._min_valid_generation_id, rec.generation_id + 1
@@ -1367,6 +1374,7 @@ class SessionMetrics:
             return rec
         rec.state = "interrupted" if interrupted else "cancelled"
         rec.cancelled_at = time.perf_counter()
+        rec.ended_wall_at = datetime.now(UTC)
         if spoken_text:
             rec.spoken_text = spoken_text
         self._min_valid_generation_id = max(
@@ -1394,6 +1402,7 @@ class SessionMetrics:
             return None
         rec.state = "completed"
         rec.completed_at = time.perf_counter()
+        rec.ended_wall_at = datetime.now(UTC)
         if self._active_llm_gen_id == rec.generation_id:
             self._active_llm_gen_id = None
         if self._active_tts_gen_id == rec.generation_id:
@@ -1412,6 +1421,7 @@ class SessionMetrics:
         """Finalize a generation whose browser playback_completed ack never arrived."""
         rec.state = "completed"
         rec.completed_at = time.perf_counter()
+        rec.ended_wall_at = datetime.now(UTC)
         if self._active_llm_gen_id == rec.generation_id:
             self._active_llm_gen_id = None
         if self._active_tts_gen_id == rec.generation_id:

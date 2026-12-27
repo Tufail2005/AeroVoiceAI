@@ -701,6 +701,9 @@ class SessionTelemetryCollector:
                                     "interruption_reason": text(
                                         "COALESCE(EXCLUDED.interruption_reason, voice_generations.interruption_reason)"
                                     ),
+                                    "started_at": text(
+                                        "COALESCE(voice_generations.started_at, EXCLUDED.started_at)"
+                                    ),
                                     "completed_at": text(
                                         "COALESCE(EXCLUDED.completed_at, voice_generations.completed_at)"
                                     ),
@@ -764,6 +767,9 @@ class SessionTelemetryCollector:
                                 set_={
                                     "decision": stmt.excluded.decision,
                                     "reason": stmt.excluded.reason,
+                                    "onset_at": text(
+                                        "COALESCE(voice_interruption_events.onset_at, EXCLUDED.onset_at)"
+                                    ),
                                     "pause_requested": stmt.excluded.pause_requested,
                                     "pause_acknowledged": stmt.excluded.pause_acknowledged,
                                     "resume_requested": stmt.excluded.resume_requested,
@@ -891,6 +897,8 @@ class SessionTelemetryCollector:
                 response_text=rec.assistant_text or None,
                 completion_status=rec.state,
                 interruption_reason=rec.interruption_reason,
+                started_at=getattr(rec, "started_wall_at", None),
+                completed_at=getattr(rec, "ended_wall_at", None),
                 server_tx_status=server_tx,
                 browser_playback_status=playback,
                 latency_metrics={
