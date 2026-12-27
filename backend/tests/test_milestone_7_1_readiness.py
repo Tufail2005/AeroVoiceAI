@@ -730,3 +730,49 @@ def test_daily_voice_quota_not_consumed_by_failed_initialization() -> None:
             )
             err3 = json.loads(ws3.receive_text())
         assert err3["code"] == "daily_quota_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_telemetry_finalize_never_drops_inflight_tool_event(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.db.session import DatabaseManager
+    from app.voice.telemetry import SessionTelemetryCollector
+
+    cfg = _make_settings()
+    db = DatabaseManager(cfg)
+    tel = SessionTelemetryCollector(
+        session_id=uuid.uuid4(),
+        organization_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        agent_name_snapshot="Test",
+        voice_id_snapshot="aura-asteria-en",
+        db=db,
+        flush_interval_seconds=0.05,
+        write_timeout_seconds=2.0,
+    )
+    persisted_exec_ids: list[str] = []
+    entered_persist = asyncio.Event()
+
+    async def _slow_persist(self: Any, snapshot: Any, events: list[Any]) -> None:
+        entered_persist.set()
+        await asyncio.sleep(0.15)
+        for ev in events:
+            if ev.kind == "tool":
+                persisted_exec_ids.append(ev.payload["execution_id"])
+
+    monkeypatch.setattr(SessionTelemetryCollector, "_persist_batch", _slow_persist)
+    tel.start()
+    tel.record_tool_event(
+        execution_id="fc_test_check_property_availability",
+        tool_name="check_property_availability",
+        execution_status="completed",
+        turn_id=3,
+        generation_id=4,
+    )
+    await asyncio.wait_for(entered_persist.wait(), timeout=1.0)
+    # Finalize while flush_once() is mid-flight inside _persist_batch.
+    await tel.finalize(end_reason="client_ended")
+    assert tel.tool_execution_count == 1
+    assert persisted_exec_ids == ["fc_test_check_property_availability"]

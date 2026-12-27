@@ -804,6 +804,16 @@ class SessionTelemetryCollector:
                     self.stats.last_flush_duration_ms = elapsed_ms
                     return True
                 except asyncio.CancelledError:
+                    # Preserve drained snapshot/events if cancelled during hard shutdown.
+                    if snapshot is not None and self._pending_snapshot is None:
+                        self._pending_snapshot = snapshot
+                    if self._queue is not None:
+                        for ev in events:
+                            try:
+                                self._queue.put_nowait(ev)
+                            except asyncio.QueueFull:
+                                break
+                        self.stats.current_queue_depth = self._queue.qsize()
                     raise
                 except Exception as exc:
                     if attempt < self.max_retries:
@@ -843,8 +853,18 @@ class SessionTelemetryCollector:
 
         if self._flush_task is not None:
             if not self._flush_task.done():
-                self._flush_task.cancel()
-            await asyncio.gather(self._flush_task, return_exceptions=True)
+                # If a periodic flush is mid-write, let it finish before cancelling so
+                # already-drained events (tools/turns/RAG) are never dropped on disconnect.
+                if self._flush_lock is not None and self._flush_lock.locked():
+                    try:
+                        async with asyncio.timeout(self.write_timeout_seconds + 1.0):
+                            await self._flush_task
+                    except (TimeoutError, asyncio.CancelledError):
+                        self._flush_task.cancel()
+                        await asyncio.gather(self._flush_task, return_exceptions=True)
+                else:
+                    self._flush_task.cancel()
+                    await asyncio.gather(self._flush_task, return_exceptions=True)
             self._flush_task = None
 
         # Drain remaining queued events in bounded chunks.
