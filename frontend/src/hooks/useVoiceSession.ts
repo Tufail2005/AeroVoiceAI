@@ -728,10 +728,67 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           });
           break;
         }
+        case "playback_pause": {
+          if (parsed.session_id !== activeSessionIdRef.current) return;
+          const genId = parsed.generation_id;
+          const candId = parsed.candidate_id;
+          if (typeof genId === "number" && genId > 0) {
+            const result = playbackRef.current?.pauseGeneration(genId, candId);
+            if (result?.applied && socket.readyState === WebSocket.OPEN) {
+              try {
+                socket.send(
+                  JSON.stringify({
+                    type: "playback_paused",
+                    generation_id: genId,
+                    candidate_id: candId,
+                  }),
+                );
+              } catch {
+                // Ignore send failures during disconnect.
+              }
+            }
+            devLog("playback_paused", {
+              generationId: genId,
+              candidateId: candId ?? null,
+              retainedSamples: result?.retainedSamples ?? 0,
+              stoppedNodes: result?.stoppedNodes ?? 0,
+            });
+          }
+          break;
+        }
+        case "playback_resume": {
+          if (parsed.session_id !== activeSessionIdRef.current) return;
+          const genId = parsed.generation_id;
+          const candId = parsed.candidate_id;
+          if (typeof genId === "number" && genId > 0) {
+            const result = playbackRef.current?.resumeGeneration(genId, candId);
+            if (result?.applied && socket.readyState === WebSocket.OPEN) {
+              try {
+                socket.send(
+                  JSON.stringify({
+                    type: "playback_resumed",
+                    generation_id: genId,
+                    candidate_id: candId,
+                  }),
+                );
+              } catch {
+                // Ignore send failures during disconnect.
+              }
+            }
+            devLog("playback_resumed", {
+              generationId: genId,
+              candidateId: candId ?? null,
+              resumedSamples: result?.resumedSamples ?? 0,
+              scheduledNodes: result?.scheduledNodes ?? 0,
+            });
+          }
+          break;
+        }
         case "interruption": {
           if (parsed.session_id !== activeSessionIdRef.current) return;
           const receivedAt = performance.now();
           const genId = parsed.generation_id;
+          const candId = parsed.candidate_id;
           devLog("interruption_event_received", {
             sessionId: parsed.session_id,
             turnId: parsed.turn_id ?? null,
@@ -744,6 +801,19 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           });
           if (typeof genId === "number" && genId > 0) {
             const result = playbackRef.current?.handleInterruption(genId);
+            if (socket.readyState === WebSocket.OPEN) {
+              try {
+                socket.send(
+                  JSON.stringify({
+                    type: "playback_cleared",
+                    generation_id: genId,
+                    candidate_id: candId,
+                  }),
+                );
+              } catch {
+                // Ignore send failures during disconnect.
+              }
+            }
             const clearMs = Number(
               (performance.now() - clearStartedAt).toFixed(2),
             );

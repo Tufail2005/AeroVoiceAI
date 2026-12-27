@@ -139,6 +139,8 @@ export interface SessionReadyEvent {
   audio_in_sample_rate?: number;
   audio_out_sample_rate?: number;
   interruption_enabled?: boolean;
+  turnsense_enabled?: boolean;
+  smart_turn_enabled?: boolean;
   agent_id?: string;
   agent_name?: string;
   voice_id?: string;
@@ -173,6 +175,25 @@ export interface InterruptionEvent {
   session_id: string;
   turn_id?: number;
   generation_id?: number;
+  candidate_id?: number;
+  reason?: string;
+}
+
+export interface PlaybackPauseEvent {
+  type: "playback_pause";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+  candidate_id?: number;
+  reason?: string;
+}
+
+export interface PlaybackResumeEvent {
+  type: "playback_resume";
+  session_id: string;
+  turn_id?: number;
+  generation_id?: number;
+  candidate_id?: number;
   reason?: string;
 }
 
@@ -224,6 +245,8 @@ export type ServerEvent =
   | TranscriptEvent
   | TurnStartedEvent
   | TurnCompletedEvent
+  | PlaybackPauseEvent
+  | PlaybackResumeEvent
   | InterruptionEvent
   | KnowledgeSourcesEvent
   | ServerErrorEvent
@@ -338,6 +361,14 @@ export function parseServerEvent(raw: string): ServerEvent | null {
           typeof parsed.interruption_enabled === "boolean"
             ? parsed.interruption_enabled
             : undefined,
+        turnsense_enabled:
+          typeof parsed.turnsense_enabled === "boolean"
+            ? parsed.turnsense_enabled
+            : undefined,
+        smart_turn_enabled:
+          typeof parsed.smart_turn_enabled === "boolean"
+            ? parsed.smart_turn_enabled
+            : undefined,
         agent_id:
           typeof parsed.agent_id === "string" ? parsed.agent_id : undefined,
         agent_name:
@@ -377,14 +408,42 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         turn_id: turnId,
         generation_id: generationId,
       };
-    case "interruption":
+    case "playback_pause": {
+      const candidateId =
+        typeof parsed.candidate_id === "number" ? parsed.candidate_id : undefined;
+      return {
+        type: "playback_pause",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+        candidate_id: candidateId,
+        reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
+      };
+    }
+    case "playback_resume": {
+      const candidateId =
+        typeof parsed.candidate_id === "number" ? parsed.candidate_id : undefined;
+      return {
+        type: "playback_resume",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+        candidate_id: candidateId,
+        reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
+      };
+    }
+    case "interruption": {
+      const candidateId =
+        typeof parsed.candidate_id === "number" ? parsed.candidate_id : undefined;
       return {
         type: "interruption",
         session_id: parsed.session_id,
         turn_id: turnId,
         generation_id: generationId,
+        candidate_id: candidateId,
         reason: typeof parsed.reason === "string" ? parsed.reason : undefined,
       };
+    }
     case "knowledge_sources": {
       const validStatuses = new Set([
         "sufficient",

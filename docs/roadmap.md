@@ -73,15 +73,17 @@ docker stats aero-bench
 
 **Pass when** “How much is a root canal?” returns the fixture’s exact price, “How long does it take?” retrieves the matching duration, and an unsupported question produces no invented answer.
 
-## 4. Turn detection and interruptions
+## 4. Turn detection and interruptions *(complete locally)*
 
-- [ ] Add Silero VAD to detect speech onset. Start with a configurable silence timeout for turn endings. Tune short speech and acknowledgment handling with “hmm,” background noise and “wait.”
-- [ ] Assign turn IDs. On barge-in, stop browser audio immediately, clear scheduled playback, cancel active generation and synthesis where supported, and discard late audio from the old turn.
-- [ ] Implement backchannel discrimination, false interruption reduction, and reversible interruption handling.
-- [ ] Process the new utterance exactly once. Mark interrupted replies in history and avoid treating an unheard reply as completed. Never replay a booking request automatically.
-- [ ] **Optional** — Benchmark Pipecat Smart Turn against the timeout on mid-sentence pauses and evaluate TurnSense optimization. Keep Smart Turn only if it reduces premature responses within the measured CPU and memory budget.
+- [x] Add Silero VAD speech onset + TurnSense speculative interruption candidate state machine (`backend/app/voice/turnsense/`). Tune short speech, repeated-letter backchannels (`hmm`, `hmmmm`, `uh-huh`, `mm-hmm`, `okay`, `yeah`, `i see`, `got it`), context-aware question answers, and standalone pause commands (`stop`, `wait`, `pause`, `hold on`, `stop talking`, `let me finish`, `please stop`, `give me a second`).
+- [x] Assign turn/generation/candidate IDs. Implement reversible cursor-tracked browser playback (`playback_pause` / `playback_resume` without suspending the shared microphone `AudioContext`), exact sample preservation, and confirmed interruption cancellation rejecting late PCM and old resumes.
+- [x] Adopt `TURNSENSE_PAUSE_DELAY_MS=300` delayed pause (`-87.2%` unnecessary simulated silence, `10/12` uninterrupted synthetic backchannels, `0/2` uninterrupted holdout backchannels) and sustained-speech confirmation at `TURNSENSE_MAX_PAUSE_MS=750`.
+- [x] Implement adaptive English endpointing heuristics (`complete_short_question`, `short_answer`, `incomplete_phrase`, `continuation_number_or_address`, `hesitation`) with inactivity-only caps.
+- [x] Benchmark bundled Pipecat Smart Turn V3 (`smart-turn-v3.2-cpu.onnx`, 8.28 MB) with shared stateless ONNX session support behind `ENABLE_SMART_TURN=false`.
+- [x] Build reproducible evaluation harness (`backend/scripts/eval_turnsense.py`) and 51-scenario versioned fixture (`39` interruption + `12` endpointing; `13` holdout).
+- [x] Complete manual microphone review, Interruption B timing investigation, separated retrieval cancellation metrics (`retrieval_cancel_requested`, `retrieval_task_cancelled`, `retrieval_result_invalidated`, `retrieval_cleanup_completed`), isolated Playwright Chromium event-driven playback acknowledgement verification, and 305s Docker endurance benchmark (`164.39 MiB` peak, mocked providers). See [docs/benchmarks/milestone-4.md](benchmarks/milestone-4.md).
 
-**Pass when** the caller can interrupt during generation and playback, change a requested date and hear the corrected response without old audio resuming. Record any remaining false interruptions.
+**Pass when** the caller can interrupt during generation and playback, change a requested date and hear the corrected response without old audio resuming. Record any remaining false interruptions. *(Next target: Milestone 5 — Business tools and live data.)*
 
 ## 5. Business tools and live data
 

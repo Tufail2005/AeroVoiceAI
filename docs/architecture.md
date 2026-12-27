@@ -107,11 +107,12 @@ backend/
 │   ├── config.py                   # Typed settings loaded from environment
 │   ├── session_manager.py          # Concurrency gate (max 1), duration cap, cleanup registry
 │   ├── voice/
-│   │   ├── pipeline.py             # Pipecat pipeline builder (STT -> LLM -> TTS)
+│   │   ├── pipeline.py             # Pipecat pipeline builder (STT -> LLM -> TTS) + TurnSense integration
 │   │   ├── serializer.py           # WebSocket framing, control events, sample rates
-│   │   └── metrics.py              # Generation ownership & structured latency metrics
-│   ├── api/                        # Planned in M2–M6: agents, documents, sessions, tools
-│   ├── rag/                        # Planned in M3: pdfplumber/Gemini ingest + RRF retrieval
+│   │   ├── metrics.py              # Generation ownership & structured latency metrics
+│   │   └── turnsense/              # Implemented in M4: state, decision, adaptive endpointing
+│   ├── api/                        # Implemented in M2–M3: auth, orgs, agents, knowledge, voice
+│   ├── rag/                        # Implemented in M3: pdfplumber/Gemini ingest + RRF retrieval
 │   └── tools/                      # Planned in M5: dental booking + property search
 └── tests/                          # pytest unit & integration tests (mocked providers)
 ```

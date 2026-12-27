@@ -8,8 +8,22 @@ import {
 const INITIAL_JITTER_BUFFER_SECONDS = 0.04;
 // Upper bounds to prevent runaway RAM or stale queued audio.
 const MAX_QUEUED_AUDIO_SECONDS = 30;
+const MAX_RETAINED_PAUSE_SECONDS = 30;
 const MAX_SCHEDULED_NODES = 250;
 const MAX_CANCELLED_GENERATIONS = 100;
+
+interface ScheduledChunkRecord {
+  generationId: number | undefined;
+  pcm: Float32Array;
+  startAt: number;
+  duration: number;
+  node: PlaybackAudioNode;
+}
+
+interface PausedChunkSlice {
+  generationId: number;
+  pcm: Float32Array;
+}
 
 /**
  * Parse and validate a server-to-client framed binary audio message:
@@ -98,6 +112,11 @@ export class PCMPlaybackManager {
   private activeSessionId: string | null = null;
   private readonly scheduledNodes = new Set<PlaybackAudioNode>();
   private readonly nodeGenerations = new Map<PlaybackAudioNode, number>();
+  private readonly activeChunks = new Map<PlaybackAudioNode, ScheduledChunkRecord>();
+  private readonly pausedChunks: PausedChunkSlice[] = [];
+  private pausedGenerationId: number | null = null;
+  private pausedCandidateId: number | null = null;
+  private pausedAt: number | null = null;
   private readonly cancelledGenerationIds = new Set<number>();
   private readonly endBoundaryGenerationIds = new Set<number>();
   private readonly acknowledgedGenerationIds = new Set<number>();
@@ -141,7 +160,184 @@ export class PCMPlaybackManager {
     for (const nodeGen of this.nodeGenerations.values()) {
       if (nodeGen === generationId) return true;
     }
+    if (this.pausedGenerationId === generationId && this.pausedChunks.length > 0) {
+      return true;
+    }
     return false;
+  }
+
+  get isPaused(): boolean {
+    return this.pausedGenerationId !== null;
+  }
+
+  get currentPausedGenerationId(): number | null {
+    return this.pausedGenerationId;
+  }
+
+  get currentPausedCandidateId(): number | null {
+    return this.pausedCandidateId;
+  }
+
+  get retainedSamplesCount(): number {
+    let total = 0;
+    for (const slice of this.pausedChunks) {
+      total += slice.pcm.length;
+    }
+    return total;
+  }
+
+  get pausedDurationSeconds(): number {
+    if (this.pausedAt === null || !this.audioCtx) return 0;
+    return Math.max(0, this.audioCtx.currentTime - this.pausedAt);
+  }
+
+  /**
+   * Temporarily pause active playback for ``generationId`` without suspending
+   * the shared microphone AudioContext. Captures exact unplayed PCM samples so
+   * ``resumeGeneration()`` continues cleanly with zero replay and zero loss.
+   */
+  pauseGeneration(
+    generationId: number,
+    candidateId?: number,
+  ): { applied: boolean; retainedSamples: number; stoppedNodes: number } {
+    if (!Number.isInteger(generationId) || generationId <= 0) {
+      return { applied: false, retainedSamples: 0, stoppedNodes: 0 };
+    }
+    if (this.isGenerationRejected(generationId)) {
+      return { applied: false, retainedSamples: 0, stoppedNodes: 0 };
+    }
+    if (
+      this.pausedGenerationId === generationId &&
+      (candidateId === undefined || this.pausedCandidateId === candidateId)
+    ) {
+      return {
+        applied: true,
+        retainedSamples: this.retainedSamplesCount,
+        stoppedNodes: 0,
+      };
+    }
+
+    const audioCtx = this.audioCtx;
+    const now = audioCtx ? audioCtx.currentTime : 0;
+
+    // Collect unplayed PCM slices ordered by scheduled start time.
+    const sorted = Array.from(this.activeChunks.values())
+      .filter((rec) => rec.generationId === generationId)
+      .sort((a, b) => a.startAt - b.startAt);
+
+    let maxSamples = MAX_RETAINED_PAUSE_SECONDS * this.sourceSampleRate;
+    const retained: PausedChunkSlice[] = [];
+    for (const rec of sorted) {
+      let offsetSamples = 0;
+      if (now > rec.startAt) {
+        offsetSamples = Math.floor((now - rec.startAt) * this.sourceSampleRate);
+      }
+      if (offsetSamples >= rec.pcm.length) {
+        continue;
+      }
+      const unplayed = rec.pcm.subarray(offsetSamples);
+      if (unplayed.length === 0) continue;
+      if (maxSamples <= 0) break;
+      const slice =
+        unplayed.length <= maxSamples
+          ? unplayed.slice()
+          : unplayed.slice(0, maxSamples);
+      retained.push({ generationId, pcm: slice });
+      maxSamples -= slice.length;
+    }
+
+    // Stop & disconnect active nodes for this generation without firing onended acks.
+    let stoppedNodes = 0;
+    for (const rec of sorted) {
+      this.scheduledNodes.delete(rec.node);
+      this.nodeGenerations.delete(rec.node);
+      this.activeChunks.delete(rec.node);
+      rec.node.onended = null;
+      try {
+        rec.node.stop();
+      } catch {
+        // Ignore already-stopped nodes.
+      }
+      try {
+        rec.node.disconnect();
+      } catch {
+        // Ignore already-disconnected nodes.
+      }
+      stoppedNodes++;
+    }
+
+    this.pausedChunks.length = 0;
+    this.pausedChunks.push(...retained);
+    this.pausedGenerationId = generationId;
+    this.pausedCandidateId = candidateId ?? null;
+    this.pausedAt = now;
+    this.nextStartTime = now;
+
+    if (this.isPlaying) {
+      this.isPlaying = false;
+      this.callbacks.onPlaybackStateChange?.(false);
+    }
+
+    return {
+      applied: true,
+      retainedSamples: this.retainedSamplesCount,
+      stoppedNodes,
+    };
+  }
+
+  /**
+   * Resume a previously paused generation from the exact unplayed PCM cursor.
+   * Rejects stale, cancelled, or mismatched candidate resume events.
+   */
+  resumeGeneration(
+    generationId: number,
+    candidateId?: number,
+  ): { applied: boolean; resumedSamples: number; scheduledNodes: number } {
+    if (!Number.isInteger(generationId) || generationId <= 0) {
+      return { applied: false, resumedSamples: 0, scheduledNodes: 0 };
+    }
+    if (this.isGenerationRejected(generationId)) {
+      return { applied: false, resumedSamples: 0, scheduledNodes: 0 };
+    }
+    if (this.pausedGenerationId !== generationId) {
+      return { applied: false, resumedSamples: 0, scheduledNodes: 0 };
+    }
+    if (
+      candidateId !== undefined &&
+      this.pausedCandidateId !== null &&
+      this.pausedCandidateId !== candidateId
+    ) {
+      return { applied: false, resumedSamples: 0, scheduledNodes: 0 };
+    }
+
+    const audioCtx = this.audioCtx;
+    const chunks = this.pausedChunks.splice(0, this.pausedChunks.length);
+    this.pausedGenerationId = null;
+    this.pausedCandidateId = null;
+    this.pausedAt = null;
+
+    if (!audioCtx || audioCtx.state === "closed" || chunks.length === 0) {
+      this.maybeAcknowledgeGeneration(generationId);
+      return { applied: true, resumedSamples: 0, scheduledNodes: 0 };
+    }
+
+    const now = audioCtx.currentTime;
+    this.nextStartTime = now + INITIAL_JITTER_BUFFER_SECONDS;
+    let resumedSamples = 0;
+    let scheduledNodes = 0;
+
+    for (const slice of chunks) {
+      if (slice.generationId !== generationId || slice.pcm.length === 0) continue;
+      if (this.scheduleFloat32Chunk(slice.pcm, this.activeSessionId ?? "", generationId)) {
+        resumedSamples += slice.pcm.length;
+        scheduledNodes++;
+      }
+    }
+
+    if (scheduledNodes === 0) {
+      this.maybeAcknowledgeGeneration(generationId);
+    }
+    return { applied: true, resumedSamples, scheduledNodes };
   }
 
   private maybeAcknowledgeGeneration(generationId: number): void {
@@ -250,6 +446,7 @@ export class PCMPlaybackManager {
     for (const node of toStop) {
       this.scheduledNodes.delete(node);
       this.nodeGenerations.delete(node);
+      this.activeChunks.delete(node);
       node.onended = null;
       try {
         node.stop();
@@ -262,6 +459,12 @@ export class PCMPlaybackManager {
         // Ignore already-disconnected nodes.
       }
     }
+    if (this.pausedGenerationId !== null && this.pausedGenerationId <= generationId) {
+      this.pausedChunks.length = 0;
+      this.pausedGenerationId = null;
+      this.pausedCandidateId = null;
+      this.pausedAt = null;
+    }
     return {
       clearedNodes: toStop.length,
       applied: true,
@@ -269,19 +472,13 @@ export class PCMPlaybackManager {
     };
   }
 
-  enqueue(buffer: ArrayBuffer, sessionId: string, generationId?: number): boolean {
-    if (!this.activeSessionId || sessionId !== this.activeSessionId) {
-      return false;
-    }
-    if (this.isGenerationRejected(generationId)) {
-      this.staleFramesRejectedCount++;
-      return false;
-    }
+  private scheduleFloat32Chunk(
+    float32: Float32Array,
+    sessionId: string,
+    generationId?: number,
+  ): boolean {
     const audioCtx = this.audioCtx;
-    if (!audioCtx || audioCtx.state === "closed") {
-      return false;
-    }
-    if (buffer.byteLength < 2) {
+    if (!audioCtx || audioCtx.state === "closed" || float32.length === 0) {
       return false;
     }
 
@@ -298,9 +495,6 @@ export class PCMPlaybackManager {
       });
       return false;
     }
-
-    const float32 = decodePCM16LEToFloat32(buffer);
-    if (float32.length === 0) return false;
 
     const audioBuffer = audioCtx.createBuffer(
       1,
@@ -331,10 +525,18 @@ export class PCMPlaybackManager {
     if (generationId !== undefined) {
       this.nodeGenerations.set(source, generationId);
     }
+    this.activeChunks.set(source, {
+      generationId,
+      pcm: float32,
+      startAt,
+      duration: audioBuffer.duration,
+      node: source,
+    });
     source.onended = () => {
       if (!this.scheduledNodes.has(source)) return;
       this.scheduledNodes.delete(source);
       this.nodeGenerations.delete(source);
+      this.activeChunks.delete(source);
       try {
         source.disconnect();
       } catch {
@@ -368,11 +570,58 @@ export class PCMPlaybackManager {
     return true;
   }
 
-  /** Stop and disconnect all scheduled/active audio nodes immediately. */
+  enqueue(buffer: ArrayBuffer, sessionId: string, generationId?: number): boolean {
+    if (!this.activeSessionId || sessionId !== this.activeSessionId) {
+      return false;
+    }
+    if (this.isGenerationRejected(generationId)) {
+      this.staleFramesRejectedCount++;
+      return false;
+    }
+    const audioCtx = this.audioCtx;
+    if (!audioCtx || audioCtx.state === "closed") {
+      return false;
+    }
+    if (buffer.byteLength < 2) {
+      return false;
+    }
+
+    const float32 = decodePCM16LEToFloat32(buffer);
+    if (float32.length === 0) return false;
+
+    // While paused for speculative TurnSense evaluation, buffer incoming chunks
+    // for the paused generation without starting audible playback.
+    if (
+      this.pausedGenerationId !== null &&
+      generationId !== undefined &&
+      generationId === this.pausedGenerationId
+    ) {
+      const remaining =
+        MAX_RETAINED_PAUSE_SECONDS * this.sourceSampleRate -
+        this.retainedSamplesCount;
+      if (remaining <= 0) {
+        this.callbacks.onQueueLimitExceeded?.(MAX_RETAINED_PAUSE_SECONDS);
+        return false;
+      }
+      const slice =
+        float32.length <= remaining ? float32 : float32.slice(0, remaining);
+      this.pausedChunks.push({ generationId, pcm: slice });
+      return true;
+    }
+
+    return this.scheduleFloat32Chunk(float32, sessionId, generationId);
+  }
+
+  /** Stop and disconnect all scheduled/active audio nodes and clear paused buffers immediately. */
   clearPlayback(): void {
     const nodes = Array.from(this.scheduledNodes);
     this.scheduledNodes.clear();
     this.nodeGenerations.clear();
+    this.activeChunks.clear();
+    this.pausedChunks.length = 0;
+    this.pausedGenerationId = null;
+    this.pausedCandidateId = null;
+    this.pausedAt = null;
 
     for (const node of nodes) {
       node.onended = null;

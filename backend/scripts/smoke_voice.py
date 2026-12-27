@@ -71,8 +71,40 @@ def check_health(health_url: str) -> dict[str, object]:
         return json.loads(resp.read().decode("utf-8"))
 
 
-async def send_utterance(ws: websockets.ClientConnection, pcm: bytes, trailing_silence_secs: float) -> float:
-    """Stream PCM audio in real-time 20 ms chunks plus trailing silence."""
+def _detect_speech_bounds_ms(pcm: bytes, threshold: int = 250) -> tuple[float, float]:
+    """Return approximate (onset_ms, endpoint_ms) inside a 16 kHz mono PCM16 buffer."""
+    total_samples = len(pcm) // 2
+    if total_samples == 0:
+        return 0.0, 0.0
+    first_idx: int | None = None
+    last_idx: int | None = None
+    for i in range(0, total_samples, CHUNK_SAMPLES):
+        window = pcm[i * 2 : (i + CHUNK_SAMPLES) * 2]
+        if window and audioop.rms(window, 2) >= threshold:
+            if first_idx is None:
+                first_idx = i
+            last_idx = min(total_samples, i + CHUNK_SAMPLES)
+    if first_idx is None or last_idx is None:
+        return 0.0, (total_samples / INPUT_SAMPLE_RATE) * 1000.0
+    return (
+        (first_idx / INPUT_SAMPLE_RATE) * 1000.0,
+        (last_idx / INPUT_SAMPLE_RATE) * 1000.0,
+    )
+
+
+async def send_utterance(
+    ws: websockets.ClientConnection,
+    pcm: bytes,
+    trailing_silence_secs: float,
+    turn_timings: dict[str, float | None],
+) -> dict[str, float | None]:
+    """Stream PCM audio concurrently in real-time 20 ms chunks, recording monotonic refs."""
+    onset_offset_ms, endpoint_offset_ms = _detect_speech_bounds_ms(pcm)
+    tx_start = time.perf_counter()
+    turn_timings["first_mic_frame_tx_at"] = tx_start
+    turn_timings["speech_onset_tx_at"] = tx_start + (onset_offset_ms / 1000.0)
+    turn_timings["speech_endpoint_tx_at"] = tx_start + (endpoint_offset_ms / 1000.0)
+
     for offset in range(0, len(pcm), CHUNK_BYTES):
         chunk = pcm[offset : offset + CHUNK_BYTES]
         if len(chunk) % 2 != 0:
@@ -81,13 +113,36 @@ async def send_utterance(ws: websockets.ClientConnection, pcm: bytes, trailing_s
             await ws.send(chunk)
         await asyncio.sleep(CHUNK_MS / 1000.0)
 
-    speech_end_at = time.perf_counter()
     silence_chunks = int(trailing_silence_secs * 1000 / CHUNK_MS)
     silence = b"\x00" * CHUNK_BYTES
     for _ in range(silence_chunks):
         await ws.send(silence)
         await asyncio.sleep(CHUNK_MS / 1000.0)
-    return speech_end_at
+
+    turn_timings["end_of_tx_at"] = time.perf_counter()
+    return turn_timings
+
+
+def _report_turn_latency(label: str, timings: dict[str, float | None]) -> None:
+    """Print monotonic latency references without clamping negative values."""
+    first_rx = timings.get("first_audio_rx_at")
+    if first_rx is None:
+        print(f"{label}: no audio received")
+        return
+    onset = timings.get("speech_onset_tx_at")
+    endpoint = timings.get("speech_endpoint_tx_at")
+    end_tx = timings.get("end_of_tx_at")
+    from_endpoint = (first_rx - endpoint) * 1000.0 if endpoint is not None else None
+    from_tx_end = (first_rx - end_tx) * 1000.0 if end_tx is not None else None
+    from_onset = (first_rx - onset) * 1000.0 if onset is not None else None
+    note = " (early_response_during_speech)" if (from_endpoint is not None and from_endpoint < 0) else ""
+    print(
+        f"{label} latency:"
+        f" from_speech_end={from_endpoint:.1f} ms{note}" if from_endpoint is not None else f"{label} latency:",
+        f"from_tx_end={from_tx_end:.1f} ms" if from_tx_end is not None else "",
+        f"from_onset={from_onset:.1f} ms" if from_onset is not None else "",
+        f"generation_id={timings.get('generation_id')}",
+    )
 
 
 async def run_smoke(args: argparse.Namespace) -> None:
@@ -107,7 +162,14 @@ async def run_smoke(args: argparse.Namespace) -> None:
     turn_audio: list[bytearray] = [bytearray()]
     turn_completed = asyncio.Event()
     session_ready = asyncio.Event()
-    first_audio_at: float | None = None
+    current_timings: dict[str, float | None] = {
+        "first_mic_frame_tx_at": None,
+        "speech_onset_tx_at": None,
+        "speech_endpoint_tx_at": None,
+        "end_of_tx_at": None,
+        "first_audio_rx_at": None,
+        "generation_id": None,
+    }
     embedded_riff_found = False
 
     async with websockets.connect(args.ws_url, origin=args.origin) as ws:
@@ -121,27 +183,45 @@ async def run_smoke(args: argparse.Namespace) -> None:
                 }
             )
         )
+
         async def reader() -> None:
-            nonlocal first_audio_at, embedded_riff_found
+            nonlocal embedded_riff_found
             try:
                 async for message in ws:
                     if isinstance(message, bytes):
                         gen_id, pcm = unpack_framed_pcm(message)
-                        if first_audio_at is None:
-                            first_audio_at = time.perf_counter()
+                        if current_timings["first_audio_rx_at"] is None:
+                            current_timings["first_audio_rx_at"] = time.perf_counter()
+                            current_timings["generation_id"] = float(gen_id)
                             print(f"First framed audio chunk: generation_id={gen_id}, pcm_bytes={len(pcm)}")
                         if b"RIFF" in pcm[:12]:
                             embedded_riff_found = True
                         turn_audio[-1].extend(pcm)
                     else:
                         event = json.loads(message)
+                        ev_type = event.get("type")
                         print("EVENT:", event)
-                        if event.get("type") == "session_ready":
+                        if ev_type == "session_ready":
                             framing = event.get("audio_framing")
                             if framing is not None and framing != AUDIO_FRAMING:
                                 raise ValueError(f"Unsupported audio_framing: {framing}")
                             session_ready.set()
-                        elif event.get("type") == "turn_completed":
+                        elif ev_type in ("playback_pause", "playback_resume", "interruption"):
+                            gen_id = event.get("generation_id")
+                            ack_type = {
+                                "playback_pause": "playback_paused",
+                                "playback_resume": "playback_resumed",
+                                "interruption": "playback_cleared",
+                            }[ev_type]
+                            if isinstance(gen_id, int) and gen_id > 0:
+                                payload: dict[str, object] = {
+                                    "type": ack_type,
+                                    "generation_id": gen_id,
+                                }
+                                if isinstance(event.get("candidate_id"), int):
+                                    payload["candidate_id"] = event["candidate_id"]
+                                await ws.send(json.dumps(payload))
+                        elif ev_type == "turn_completed":
                             gen_id = event.get("generation_id")
                             if isinstance(gen_id, int) and gen_id > 0:
                                 await ws.send(
@@ -160,19 +240,26 @@ async def run_smoke(args: argparse.Namespace) -> None:
         await asyncio.wait_for(session_ready.wait(), timeout=args.ready_timeout)
         print("Health during:", check_health(args.health_url))
 
-        sent_at = await send_utterance(ws, pcm1, args.trailing_silence)
+        # Run sending and receiving concurrently so early replies during trailing
+        # silence are timestamped accurately on network arrival.
+        await send_utterance(ws, pcm1, args.trailing_silence, current_timings)
         await asyncio.wait_for(turn_completed.wait(), timeout=20)
-        if first_audio_at is not None:
-            print(f"Turn 1 approx client first-audio after utterance send: {(first_audio_at - sent_at) * 1000:.1f} ms")
+        _report_turn_latency("Turn 1", current_timings)
 
         if pcm2 is not None:
             turn_audio.append(bytearray())
             turn_completed.clear()
-            first_audio_at = None
-            sent_at = await send_utterance(ws, pcm2, args.trailing_silence)
+            current_timings = {
+                "first_mic_frame_tx_at": None,
+                "speech_onset_tx_at": None,
+                "speech_endpoint_tx_at": None,
+                "end_of_tx_at": None,
+                "first_audio_rx_at": None,
+                "generation_id": None,
+            }
+            await send_utterance(ws, pcm2, args.trailing_silence, current_timings)
             await asyncio.wait_for(turn_completed.wait(), timeout=20)
-            if first_audio_at is not None:
-                print(f"Turn 2 approx client first-audio after utterance send: {(first_audio_at - sent_at) * 1000:.1f} ms")
+            _report_turn_latency("Turn 2", current_timings)
 
         await ws.send(json.dumps({"type": "end_session"}))
         await asyncio.wait_for(read_task, timeout=10)

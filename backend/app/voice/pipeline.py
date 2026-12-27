@@ -42,6 +42,8 @@ from pipecat.frames.frames import (
     TTSSpeakFrame,
     TTSStoppedFrame,
     TTSTextFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.metrics.metrics import TTFBMetricsData
 from pipecat.pipeline.pipeline import Pipeline
@@ -79,6 +81,17 @@ from app.voice.serializer import (
     GenerationOwnedWebsocketTransport,
     PCMWebSocketSerializer,
     make_control_event,
+)
+from app.voice.turnsense import (
+    InterruptionIntent,
+    TurnSenseSessionState,
+    classify_interruption,
+    classify_interruption_detailed,
+    compute_adaptive_endpoint_timeout,
+    evaluate_candidate,
+    is_assistant_question,
+    is_likely_incomplete_utterance,
+    normalize_utterance,
 )
 
 PLATFORM_VOICE_INSTRUCTIONS = """You communicate through real-time spoken English conversation.
@@ -125,179 +138,8 @@ DEFAULT_INCOMPLETE_EXTRA_TIMEOUT_SECS = 0.9
 DEFAULT_MAX_TURN_WAIT_SECS = 2.5
 DEFAULT_MAX_COMPLETION_TOKENS = 160
 
-# Temporary English-only heuristic for high-confidence incomplete utterances.
-# Full semantic turn detection is scheduled for Milestone 4.
-_INCOMPLETE_EXACT_STEMS = frozenset(
-    {
-        "i want to know",
-        "i would like to",
-        "can you explain",
-        "could you explain",
-        "tell me about",
-        "actually i meant",
-        "sorry i meant",
-        "let me think",
-        "hold on",
-        "wait",
-        "wait please",
-    }
-)
-
-_INCOMPLETE_TRAILING_WORDS = frozenset(
-    {
-        "a",
-        "an",
-        "the",
-        "to",
-        "of",
-        "in",
-        "on",
-        "at",
-        "for",
-        "with",
-        "about",
-        "into",
-        "from",
-        "and",
-        "or",
-        "but",
-        "because",
-        "if",
-        "that",
-        "which",
-        "would",
-        "could",
-        "should",
-        "like",
-        "meant",
-        "explain",
-        "know",
-    }
-)
-
-_STRIP_NON_WORDS_RE = re.compile(r"[^a-z0-9'\s]+")
-
-InterruptionIntent = Literal["ignore", "stop_only", "interrupt_and_continue"]
-
-_BACKCHANNEL_PHRASES = frozenset(
-    {
-        "hmm",
-        "hm",
-        "mhm",
-        "mm",
-        "mm hmm",
-        "uh huh",
-        "yeah",
-        "yep",
-        "right",
-        "ok",
-        "okay",
-    }
-)
-
-_STOP_COMMAND_PHRASES = frozenset(
-    {
-        "stop",
-        "wait",
-        "wait please",
-        "hold on",
-        "one second",
-        "let me finish",
-        "stop talking",
-    }
-)
-
-_COMPOUND_INTERRUPTION_PREFIXES = (
-    "hold on ",
-    "one second ",
-    "wait please ",
-    "stop talking ",
-    "let me finish ",
-    "stop ",
-    "wait ",
-    "no ",
-    "actually ",
-    "sorry ",
-)
-
-
-def _normalize_utterance(text: str) -> str:
-    normalized = _STRIP_NON_WORDS_RE.sub(" ", text.lower()).strip()
-    return " ".join(normalized.split())
-
-
-def classify_interruption_detailed(
-    text: str, *, is_final: bool
-) -> tuple[InterruptionIntent, str]:
-    """Return ``(intent, diagnostic_tag)`` without exposing conversation text.
-
-    Diagnostic tags:
-    - ``empty_interim``
-    - ``backchannel``
-    - ``explicit_pause``
-    - ``meaningful_speech``
-    - ``unstable_interim``
-    - ``insufficient_evidence``
-    """
-    normalized = _normalize_utterance(text)
-    if not normalized:
-        return "ignore", "empty_interim" if not is_final else "insufficient_evidence"
-    if normalized in _BACKCHANNEL_PHRASES:
-        return "ignore", "backchannel"
-    if normalized in _STOP_COMMAND_PHRASES:
-        return "stop_only", "explicit_pause"
-
-    words = normalized.split()
-    if any(normalized.startswith(prefix) for prefix in _COMPOUND_INTERRUPTION_PREFIXES):
-        return "interrupt_and_continue", "meaningful_speech"
-    if is_final:
-        return "interrupt_and_continue", "meaningful_speech"
-    meaningful = [w for w in words if w not in _BACKCHANNEL_PHRASES]
-    if len(meaningful) >= 2:
-        return "interrupt_and_continue", "meaningful_speech"
-    return "ignore", "unstable_interim"
-
-
-def classify_interruption(text: str, *, is_final: bool) -> InterruptionIntent:
-    """Classify a user transcript for conservative M1.3.2 barge-in handling."""
-    intent, _ = classify_interruption_detailed(text, is_final=is_final)
-    return intent
-
-
-def is_likely_incomplete_utterance(text: str) -> bool:
-    """Return True for high-confidence incomplete English speech fragments.
-
-    Limitations:
-    - English-only, lexical check (no semantic model or acoustic prosody).
-    - Intentionally small to avoid false holds on complete short questions.
-    - Superseded by full semantic turn detection in Milestone 4.
-    """
-    stripped = text.strip()
-    if not stripped:
-        return False
-
-    # Explicit question or exclamation punctuation indicates a finished thought.
-    if stripped.endswith(("?", "!")):
-        return False
-
-    normalized = _STRIP_NON_WORDS_RE.sub(" ", stripped.lower()).strip()
-    normalized = " ".join(normalized.split())
-    if not normalized:
-        return False
-
-    if normalized in _INCOMPLETE_EXACT_STEMS:
-        return True
-
-    # Trailing ellipsis or comma strongly signals unfinished speech.
-    if stripped.endswith(("...", "…", ",", "-", "—")):
-        return True
-
-    # A single period after a short complete sentence (e.g., "Hello.") finishes it.
-    words = normalized.split()
-    if stripped.endswith(".") and words[-1] not in _INCOMPLETE_TRAILING_WORDS:
-        return False
-
-    return words[-1] in _INCOMPLETE_TRAILING_WORDS
+# Compatibility helper alias kept for callers importing _normalize_utterance.
+_normalize_utterance = normalize_utterance
 
 
 class TranscriptSpeechTimeoutStopStrategy(SpeechTimeoutUserTurnStopStrategy):
@@ -322,6 +164,8 @@ class TranscriptSpeechTimeoutStopStrategy(SpeechTimeoutUserTurnStopStrategy):
         wait_for_transcript: bool = True,
         **kwargs: Any,
     ) -> None:
+        turnsense_state = kwargs.pop("turnsense_state", None)
+        enable_adaptive = bool(kwargs.pop("enable_adaptive", False))
         super().__init__(
             user_speech_timeout=user_speech_timeout,
             wait_for_transcript=wait_for_transcript,
@@ -331,6 +175,8 @@ class TranscriptSpeechTimeoutStopStrategy(SpeechTimeoutUserTurnStopStrategy):
         self._max_turn_wait = max_turn_wait
         self._last_transcript_at: float | None = None
         self._incomplete_hold_started_at: float | None = None
+        self._turnsense_state: TurnSenseSessionState | None = turnsense_state
+        self._enable_adaptive: bool = enable_adaptive
 
     @property
     def requires_vad(self) -> bool:
@@ -362,11 +208,37 @@ class TranscriptSpeechTimeoutStopStrategy(SpeechTimeoutUserTurnStopStrategy):
 
     def _compute_effective_timeout(self) -> float:
         base = self._user_speech_timeout
+        now = time.perf_counter()
+        if self._enable_adaptive:
+            asked_q = (
+                self._turnsense_state.last_assistant_asked_question
+                if self._turnsense_state is not None
+                else False
+            )
+            elapsed_hold = (
+                max(0.0, now - self._incomplete_hold_started_at)
+                if self._incomplete_hold_started_at is not None
+                else 0.0
+            )
+            timeout, category = compute_adaptive_endpoint_timeout(
+                self._text,
+                base_timeout=base,
+                incomplete_extra_timeout=self._incomplete_extra_timeout,
+                max_inactivity_wait=self._max_turn_wait,
+                assistant_asked_question=asked_q,
+                elapsed_hold=elapsed_hold,
+            )
+            if category in ("incomplete_phrase", "continuation_number_or_address", "hesitation"):
+                if self._incomplete_hold_started_at is None:
+                    self._incomplete_hold_started_at = now
+            else:
+                self._incomplete_hold_started_at = None
+            return timeout
+
         if not is_likely_incomplete_utterance(self._text):
             self._incomplete_hold_started_at = None
             return base
 
-        now = time.perf_counter()
         if self._incomplete_hold_started_at is None:
             self._incomplete_hold_started_at = now
         # Bound only the extra silence hold while stalled on an incomplete phrase,
@@ -445,7 +317,7 @@ def _tag_frame(frame: Frame, *, turn_id: int, generation_id: int) -> None:
 
 
 class _InboundEventProcessor(FrameProcessor):
-    """Emits user transcript control events and triggers conservative transcript barge-in."""
+    """Emits user transcript control events and coordinates TurnSense barge-in & recovery."""
 
     def __init__(
         self,
@@ -453,11 +325,245 @@ class _InboundEventProcessor(FrameProcessor):
         session_id: str,
         session_metrics: SessionMetrics,
         enable_interruption: bool = False,
+        enable_turnsense: bool = False,
+        turnsense_state: TurnSenseSessionState | None = None,
+        candidate_timeout_ms: int = 350,
+        pause_delay_ms: int = 300,
+        max_pause_ms: int = 750,
+        min_speech_ms: int = 150,
     ) -> None:
         super().__init__()
         self._session_id = session_id
         self._session_metrics = session_metrics
         self._enable_interruption = enable_interruption
+        self._enable_turnsense = enable_turnsense
+        self._turnsense = turnsense_state or TurnSenseSessionState(session_id=session_id)
+        self._candidate_timeout_ms = candidate_timeout_ms
+        self._pause_delay_ms = pause_delay_ms
+        self._max_pause_ms = max_pause_ms
+        self._min_speech_ms = min_speech_ms
+
+    async def _emit_playback_pause(self, cand: Any, *, source: str) -> None:
+        if cand.is_terminal or cand.pause_sent:
+            return
+        active = self._session_metrics.interruptible_generation
+        if active is None or active.generation_id != cand.generation_id:
+            return
+        cand.pause_sent = True
+        cand.pause_requested_at = time.perf_counter()
+        cand.state = "playback_paused"
+        self._turnsense.pauses_requested += 1
+        self._session_metrics.log_event(
+            "playback_pause_requested",
+            turn_id=cand.turn_id,
+            generation_id=cand.generation_id,
+            candidate_id=cand.candidate_id,
+            reason=source,
+        )
+        await self.push_frame(
+            OutputTransportMessageUrgentFrame(
+                message=make_control_event(
+                    "playback_pause",
+                    session_id=self._session_id,
+                    turn_id=cand.turn_id,
+                    generation_id=cand.generation_id,
+                    candidate_id=cand.candidate_id,
+                    reason=source,
+                )
+            )
+        )
+
+    async def start_interruption_candidate(self, *, source: str = "vad_speech_onset") -> bool:
+        """Start a speculative interruption candidate with an optional delayed pause window."""
+        if not self._enable_interruption:
+            return False
+        active = self._session_metrics.interruptible_generation
+        if active is None:
+            return False
+
+        # Fallback to immediate M3 cancellation when TurnSense is disabled.
+        if not self._enable_turnsense:
+            return await self.trigger_interruption(source=source, reason=source)
+
+        existing = self._turnsense.active_candidate
+        if existing is not None and not existing.is_terminal:
+            if existing.generation_id == active.generation_id:
+                existing.vad_stopped = False
+                return False
+            self._turnsense.record_terminal(
+                existing,
+                state="cancelled",
+                reason="superseded_generation",
+                now=time.perf_counter(),
+            )
+
+        now = time.perf_counter()
+        deadline = now + (self._candidate_timeout_ms / 1000.0)
+        cand = self._turnsense.next_candidate(
+            generation_id=active.generation_id,
+            turn_id=active.turn_id,
+            vad_onset_at=now,
+            deadline_at=deadline,
+            assistant_speaking=True,
+        )
+        self._session_metrics.log_event(
+            "interruption_candidate_started",
+            turn_id=active.turn_id,
+            generation_id=active.generation_id,
+            candidate_id=cand.candidate_id,
+            source=source,
+            pause_delay_ms=self._pause_delay_ms,
+        )
+        if self._pause_delay_ms <= 0:
+            await self._emit_playback_pause(cand, source=source)
+        # Schedule cancellation-safe evidence/pause/max-pause evaluation timer.
+        timer_task = asyncio.create_task(self._candidate_timer(cand.candidate_id, source=source))
+        self._turnsense.set_timer(timer_task)
+        return True
+
+    async def _candidate_timer(self, candidate_id: int, *, source: str = "vad_speech_onset") -> None:
+        try:
+            # Phase 1: short unpaused evidence window so brief backchannels & noise
+            # resolve with completely uninterrupted playback.
+            if self._pause_delay_ms > 0:
+                await asyncio.sleep(self._pause_delay_ms / 1000.0)
+                cand = self._turnsense.active_candidate
+                if cand is None or cand.candidate_id != candidate_id or cand.is_terminal:
+                    return
+                decision = evaluate_candidate(
+                    cand,
+                    now=time.perf_counter(),
+                    candidate_timeout_ms=self._candidate_timeout_ms,
+                    max_pause_ms=self._max_pause_ms,
+                    min_speech_ms=self._min_speech_ms,
+                )
+                if decision.action != "wait":
+                    await self._apply_candidate_decision(cand, decision.action, decision.reason, decision.tag)
+                    return
+                await self._emit_playback_pause(cand, source=source)
+
+            # Phase 2: wait until candidate_timeout_ms (if still remaining) then max_pause_ms.
+            cand = self._turnsense.active_candidate
+            if cand is None or cand.candidate_id != candidate_id or cand.is_terminal:
+                return
+            remaining_to_max = max(
+                0.0,
+                (cand.vad_onset_at + self._max_pause_ms / 1000.0) - time.perf_counter(),
+            )
+            if remaining_to_max > 0:
+                await asyncio.sleep(remaining_to_max)
+            cand = self._turnsense.active_candidate
+            if cand is None or cand.candidate_id != candidate_id or cand.is_terminal:
+                return
+            decision = evaluate_candidate(
+                cand,
+                now=time.perf_counter(),
+                candidate_timeout_ms=self._candidate_timeout_ms,
+                max_pause_ms=self._max_pause_ms,
+                min_speech_ms=self._min_speech_ms,
+            )
+            await self._apply_candidate_decision(cand, decision.action, decision.reason, decision.tag)
+        except asyncio.CancelledError:
+            return
+
+    async def _apply_candidate_decision(
+        self,
+        cand: Any,
+        action: str,
+        reason: str,
+        tag: str,
+    ) -> None:
+        if cand.is_terminal:
+            return
+        now = time.perf_counter()
+        if action == "wait":
+            return
+
+        # Never cancel or resume a generation that is no longer active.
+        active = self._session_metrics.interruptible_generation
+        if active is None or active.generation_id != cand.generation_id:
+            self._turnsense.record_terminal(
+                cand, state="cancelled", reason="stale_generation", now=now, tag=tag
+            )
+            return
+
+        if action == "reject_resume":
+            if not self._turnsense.record_terminal(
+                cand, state="interruption_rejected", reason=reason, now=now, tag=tag
+            ):
+                return
+            self._session_metrics.log_event(
+                "interruption_rejected",
+                turn_id=cand.turn_id,
+                generation_id=cand.generation_id,
+                candidate_id=cand.candidate_id,
+                reason=reason,
+                classification=tag,
+                paused=cand.pause_sent,
+                duration_ms=round(max(0.0, (now - cand.vad_onset_at) * 1000.0), 2),
+            )
+            if not cand.pause_sent:
+                return
+            self._turnsense.resumes_requested += 1
+            self._session_metrics.log_event(
+                "playback_resume_requested",
+                turn_id=cand.turn_id,
+                generation_id=cand.generation_id,
+                candidate_id=cand.candidate_id,
+                reason=reason,
+            )
+            await self.push_frame(
+                OutputTransportMessageUrgentFrame(
+                    message=make_control_event(
+                        "playback_resume",
+                        session_id=self._session_id,
+                        turn_id=cand.turn_id,
+                        generation_id=cand.generation_id,
+                        candidate_id=cand.candidate_id,
+                        reason=reason,
+                    )
+                )
+            )
+            return
+
+        # Confirmed interruption or explicit stop command.
+        if not self._turnsense.record_terminal(
+            cand, state="interruption_confirmed", reason=reason, now=now, tag=tag
+        ):
+            return
+        self._session_metrics.log_event(
+            "interruption_confirmed",
+            turn_id=cand.turn_id,
+            generation_id=cand.generation_id,
+            candidate_id=cand.candidate_id,
+            reason=reason,
+            classification=tag,
+            duration_ms=round(max(0.0, (now - cand.vad_onset_at) * 1000.0), 2),
+        )
+        source = "final_transcript" if cand.is_final else ("interim_transcript" if cand.transcript else "turnsense_timer")
+        await self.trigger_interruption(
+            source=source,
+            reason=reason,
+            is_final=cand.is_final if cand.transcript else None,
+            candidate_id=cand.candidate_id,
+        )
+
+    async def notify_vad_stopped(self) -> None:
+        """Inform TurnSense that VAD detected end of speech."""
+        cand = self._turnsense.active_candidate
+        if cand is None or cand.is_terminal:
+            return
+        now = time.perf_counter()
+        cand.vad_stopped = True
+        cand.vad_stopped_at = now
+        decision = evaluate_candidate(
+            cand,
+            now=now,
+            candidate_timeout_ms=self._candidate_timeout_ms,
+            max_pause_ms=self._max_pause_ms,
+            min_speech_ms=self._min_speech_ms,
+        )
+        await self._apply_candidate_decision(cand, decision.action, decision.reason, decision.tag)
 
     async def trigger_interruption(
         self,
@@ -465,6 +571,7 @@ class _InboundEventProcessor(FrameProcessor):
         source: str,
         reason: str,
         is_final: bool | None = None,
+        candidate_id: int | None = None,
     ) -> bool:
         """Single authoritative, idempotent interruption coordinator for VAD and STT."""
         if not self._enable_interruption:
@@ -472,6 +579,16 @@ class _InboundEventProcessor(FrameProcessor):
         active = self._session_metrics.interruptible_generation
         if active is None:
             return False
+
+        # Cancel any lingering candidate timer when interruption is confirmed.
+        existing = self._turnsense.active_candidate
+        if existing is not None and not existing.is_terminal:
+            self._turnsense.record_terminal(
+                existing,
+                state="interruption_confirmed",
+                reason=reason,
+                now=time.perf_counter(),
+            )
 
         detected_at = time.perf_counter()
         invalidated = self._session_metrics.invalidate_active_generation(
@@ -486,12 +603,17 @@ class _InboundEventProcessor(FrameProcessor):
         }
         if is_final is not None:
             log_extra["is_final"] = is_final
+        if candidate_id is not None:
+            log_extra["candidate_id"] = candidate_id
         self._session_metrics.log_event(
             "interruption_detected",
             turn_id=invalidated.turn_id,
             generation_id=invalidated.generation_id,
             **log_extra,
         )
+        event_fields: dict[str, Any] = {"reason": reason}
+        if candidate_id is not None:
+            event_fields["candidate_id"] = candidate_id
         # Dispatch browser interruption event immediately before provider cancellation.
         await self.push_frame(
             OutputTransportMessageUrgentFrame(
@@ -500,7 +622,7 @@ class _InboundEventProcessor(FrameProcessor):
                     session_id=self._session_id,
                     turn_id=invalidated.turn_id,
                     generation_id=invalidated.generation_id,
-                    reason=reason,
+                    **event_fields,
                 )
             )
         )
@@ -536,7 +658,13 @@ class _InboundEventProcessor(FrameProcessor):
             return
         if not is_final:
             self._session_metrics.mark_first_interim_during_assistant(active.generation_id)
-        intent, tag = classify_interruption_detailed(text, is_final=is_final)
+
+        asked_q = self._turnsense.last_assistant_asked_question
+        intent, tag = classify_interruption_detailed(
+            text,
+            is_final=is_final,
+            assistant_asked_question=asked_q,
+        )
         self._session_metrics.log_event(
             "interruption_classification",
             turn_id=active.turn_id,
@@ -544,6 +672,27 @@ class _InboundEventProcessor(FrameProcessor):
             classification=tag,
             is_final=is_final,
         )
+
+        # If a speculative TurnSense candidate is active, evolve it with transcript evidence.
+        cand = self._turnsense.active_candidate
+        if self._enable_turnsense and cand is not None and not cand.is_terminal:
+            if cand.generation_id == active.generation_id:
+                cand.transcript = text
+                cand.is_final = is_final
+                cand.transcript_revision_count += 1
+                cand.classification_tag = tag
+                decision = evaluate_candidate(
+                    cand,
+                    now=time.perf_counter(),
+                    candidate_timeout_ms=self._candidate_timeout_ms,
+                    max_pause_ms=self._max_pause_ms,
+                    min_speech_ms=self._min_speech_ms,
+                )
+                await self._apply_candidate_decision(
+                    cand, decision.action, decision.reason, decision.tag
+                )
+                return
+
         if intent == "ignore":
             return
 
@@ -553,6 +702,14 @@ class _InboundEventProcessor(FrameProcessor):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
+        # LLMUserAggregator broadcasts raw VAD stop/start frames upstream as well as
+        # downstream; observe them directly so TurnSense does not wait on wait_for_transcript.
+        if self._enable_turnsense and isinstance(frame, VADUserStoppedSpeakingFrame):
+            await self.notify_vad_stopped()
+        elif self._enable_turnsense and isinstance(frame, VADUserStartedSpeakingFrame):
+            cand = self._turnsense.active_candidate
+            if cand is not None and not cand.is_terminal:
+                cand.vad_stopped = False
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, InterimTranscriptionFrame) and frame.text.strip():
                 await self._maybe_interrupt(frame.text, is_final=False)
@@ -611,8 +768,19 @@ class _PreLLMEventProcessor(FrameProcessor):
         self._user_id = user_id
         self._agent_config = agent_config
         self._has_ready_documents = has_ready_documents
+        self._active_retrieval: tuple[int, int, float] | None = None
+        self._retrieval_cancel_requested_at: float | None = None
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if isinstance(frame, InterruptionFrame) and self._active_retrieval is not None:
+            r_turn_id, r_gen_id, _ = self._active_retrieval
+            now = time.perf_counter()
+            self._retrieval_cancel_requested_at = now
+            self._session_metrics.log_event(
+                "retrieval_cancel_requested",
+                turn_id=r_turn_id,
+                generation_id=r_gen_id,
+            )
         await super().process_frame(frame, direction)
         if direction == FrameDirection.DOWNSTREAM and isinstance(frame, LLMContextFrame):
             messages = list(self._context.get_messages())
@@ -670,6 +838,10 @@ class _PreLLMEventProcessor(FrameProcessor):
                         retrieval_skip_reason=skip_reason,
                     )
                 else:
+                    retrieval_started_at = time.perf_counter()
+                    self._active_retrieval = (rec.turn_id, rec.generation_id, retrieval_started_at)
+                    self._retrieval_cancel_requested_at = None
+                    retrieval_was_cancelled = False
                     self._session_metrics.log_event(
                         "retrieval_requested",
                         turn_id=rec.turn_id,
@@ -684,8 +856,9 @@ class _PreLLMEventProcessor(FrameProcessor):
                             query=expanded_query,
                         )
                     except asyncio.CancelledError:
+                        retrieval_was_cancelled = True
                         self._session_metrics.log_event(
-                            "retrieval_cancelled",
+                            "retrieval_task_cancelled",
                             turn_id=rec.turn_id,
                             generation_id=rec.generation_id,
                         )
@@ -698,11 +871,28 @@ class _PreLLMEventProcessor(FrameProcessor):
                             exception_type=type(exc).__name__,
                         )
                         rag_result = None
+                    finally:
+                        finished_at = time.perf_counter()
+                        cancel_req_at = self._retrieval_cancel_requested_at
+                        self._active_retrieval = None
+                        self._retrieval_cancel_requested_at = None
+                        if retrieval_was_cancelled or cancel_req_at is not None:
+                            self._session_metrics.log_event(
+                                "retrieval_cleanup_completed",
+                                turn_id=rec.turn_id,
+                                generation_id=rec.generation_id,
+                                duration_ms=round((finished_at - retrieval_started_at) * 1000.0, 2),
+                                cancel_to_cleanup_ms=(
+                                    round((finished_at - cancel_req_at) * 1000.0, 2)
+                                    if cancel_req_at is not None
+                                    else None
+                                ),
+                            )
 
                     # Discard stale retrieval results if user interrupted while retrieving.
                     if self._session_metrics.is_generation_terminal_or_stale(rec.generation_id):
                         self._session_metrics.log_event(
-                            "retrieval_cancelled",
+                            "retrieval_result_invalidated",
                             turn_id=rec.turn_id,
                             generation_id=rec.generation_id,
                             reason="generation_invalidated",
@@ -777,12 +967,14 @@ class _OutboundEventProcessor(FrameProcessor):
         session_metrics: SessionMetrics,
         context: LLMContext,
         on_turn_completed: Callable[[], None] | None = None,
+        turnsense_state: TurnSenseSessionState | None = None,
     ) -> None:
         super().__init__()
         self._session_id = session_id
         self._session_metrics = session_metrics
         self._context = context
         self._on_turn_completed = on_turn_completed
+        self._turnsense = turnsense_state
         self._active_gen_id: int | None = None
         self._active_turn_id: int | None = None
         self._assistant_buffer: list[str] = []
@@ -882,6 +1074,9 @@ class _OutboundEventProcessor(FrameProcessor):
 
                 self._session_metrics.mark_llm_completed(gen_id, assistant_text=full_text)
                 if full_text:
+                    if self._turnsense is not None:
+                        self._turnsense.last_assistant_text = full_text
+                        self._turnsense.last_assistant_asked_question = is_assistant_question(full_text)
                     insert_assistant_reply_ordered(
                         self._context,
                         user_message_ref=rec.user_message_ref if rec else None,
@@ -1075,14 +1270,18 @@ class VoicePipelineBundle:
     stt: Any
     llm: Any
     tts: Any
+    turnsense: TurnSenseSessionState | None = None
 
 
 def build_turn_strategies(
     user_speech_timeout: float = DEFAULT_USER_SPEECH_TIMEOUT_SECS,
     *,
     enable_vad: bool = False,
+    enable_turnsense: bool = False,
+    turnsense_state: TurnSenseSessionState | None = None,
+    smart_turn_analyzer: Any = None,
 ) -> UserTurnStrategies:
-    """Return turn strategies with optional Silero VAD start detection.
+    """Return turn strategies with optional Silero VAD, TurnSense, and Smart Turn V3.
 
     Both start strategies set ``enable_interruptions=False`` so our single
     authoritative coordinator owns interruption dispatch and prevents duplicates.
@@ -1096,17 +1295,29 @@ def build_turn_strategies(
             enable_interruptions=False,
         )
     )
-    return UserTurnStrategies(
-        start=start,
-        stop=[
+    if smart_turn_analyzer is not None:
+        from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import (
+            TurnAnalyzerUserTurnStopStrategy,
+        )
+
+        stop_strategies: list[Any] = [
+            TurnAnalyzerUserTurnStopStrategy(
+                turn_analyzer=smart_turn_analyzer,
+                wait_for_transcript=True,
+            )
+        ]
+    else:
+        stop_strategies = [
             TranscriptSpeechTimeoutStopStrategy(
                 user_speech_timeout=user_speech_timeout,
                 incomplete_extra_timeout=DEFAULT_INCOMPLETE_EXTRA_TIMEOUT_SECS,
                 max_turn_wait=DEFAULT_MAX_TURN_WAIT_SECS,
                 wait_for_transcript=True,
+                turnsense_state=turnsense_state,
+                enable_adaptive=enable_turnsense,
             )
-        ],
-    )
+        ]
+    return UserTurnStrategies(start=start, stop=stop_strategies)
 
 
 def create_default_services(
@@ -1163,6 +1374,51 @@ def create_default_services(
 # _low_confidence_windows). Re-verify test_shared_silero_onnx_session_isolates_per_session_state
 # before upgrading pipecat-ai.
 _SHARED_SILERO_SESSION: Any = None
+_SHARED_SMART_TURN_SESSION: Any = None
+
+
+def _get_shared_smart_turn_session() -> Any:
+    """Lazily load and cache the stateless Smart Turn V3 ONNX InferenceSession.
+
+    Only called when ``ENABLE_SMART_TURN=true`` so disabled runs never load
+    Smart Turn weights.
+    """
+    global _SHARED_SMART_TURN_SESSION
+    if _SHARED_SMART_TURN_SESSION is not None:
+        return _SHARED_SMART_TURN_SESSION
+
+    import onnxruntime as ort
+    from importlib import resources as impresources
+
+    model_name = "smart-turn-v3.2-cpu.onnx"
+    package_path = "pipecat.audio.turn.smart_turn.data"
+    try:
+        with impresources.path(package_path, model_name) as model_path:
+            path_str = str(model_path)
+    except Exception:
+        path_str = str(impresources.files(package_path).joinpath(model_name))
+
+    so = ort.SessionOptions()
+    so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    so.inter_op_num_threads = 1
+    so.intra_op_num_threads = 1
+    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    _SHARED_SMART_TURN_SESSION = ort.InferenceSession(path_str, sess_options=so)
+    return _SHARED_SMART_TURN_SESSION
+
+
+def create_session_smart_turn_analyzer(*, sample_rate: int = AUDIO_IN_SAMPLE_RATE) -> Any:
+    """Create a per-session Smart Turn V3 analyzer sharing only the stateless ONNX session."""
+    from pipecat.audio.turn.smart_turn.base_smart_turn import BaseSmartTurn
+    from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+
+    session = _get_shared_smart_turn_session()
+    analyzer = LocalSmartTurnAnalyzerV3.__new__(LocalSmartTurnAnalyzerV3)
+    BaseSmartTurn.__init__(analyzer, sample_rate=sample_rate)
+    analyzer._log_data = False
+    analyzer._resampler = None
+    analyzer._session = session
+    return analyzer
 
 
 def _get_shared_silero_session() -> Any:
@@ -1286,9 +1542,47 @@ def build_voice_pipeline(
     """
     session_metrics = metrics or SessionMetrics(session_id=session_id)
     session_metrics.vad_enabled = bool(settings.enable_vad)
+    turnsense_state = TurnSenseSessionState(session_id=session_id)
 
     def _on_stale_audio(gen_id: int | None, num_bytes: int, reason: str) -> None:
         session_metrics.record_stale_audio_discarded(gen_id, num_bytes=num_bytes, reason=reason)
+
+    def _on_playback_paused(gen_id: int, cand_id: int | None) -> None:
+        cand = turnsense_state.active_candidate
+        now = time.perf_counter()
+        if cand is not None and cand.generation_id == gen_id:
+            if cand_id is None or cand.candidate_id == cand_id:
+                cand.pause_confirmed_at = now
+        session_metrics.log_event(
+            "playback_pause_confirmed",
+            generation_id=gen_id,
+            candidate_id=cand_id,
+        )
+
+    def _on_playback_resumed(gen_id: int, cand_id: int | None) -> None:
+        session_metrics.log_event(
+            "playback_resumed",
+            generation_id=gen_id,
+            candidate_id=cand_id,
+        )
+
+    def _on_playback_cleared(gen_id: int, cand_id: int | None) -> None:
+        session_metrics.log_event(
+            "playback_cleared",
+            generation_id=gen_id,
+            candidate_id=cand_id,
+        )
+
+    def _on_playback_completed(gen_id: int) -> None:
+        cand = turnsense_state.active_candidate
+        if cand is not None and cand.generation_id == gen_id and not cand.is_terminal:
+            turnsense_state.record_terminal(
+                cand,
+                state="cancelled",
+                reason="generation_completed",
+                now=time.perf_counter(),
+            )
+        session_metrics.acknowledge_browser_playback_completed(gen_id)
 
     serializer = PCMWebSocketSerializer(
         session_id=session_id,
@@ -1300,7 +1594,10 @@ def build_voice_pipeline(
         on_stale_audio=_on_stale_audio,
         is_generation_valid=session_metrics.is_generation_allowed_for_audio,
         on_end_session=on_end_session,
-        on_playback_completed=session_metrics.acknowledge_browser_playback_completed,
+        on_playback_completed=_on_playback_completed,
+        on_playback_paused=_on_playback_paused,
+        on_playback_resumed=_on_playback_resumed,
+        on_playback_cleared=_on_playback_cleared,
     )
     transport = GenerationOwnedWebsocketTransport(
         websocket=websocket,
@@ -1362,13 +1659,34 @@ def build_voice_pipeline(
             min_volume=settings.vad_min_volume,
         )
 
+    smart_turn_analyzer: Any = None
+    if settings.enable_smart_turn and settings.enable_vad:
+        try:
+            st_start = time.perf_counter()
+            smart_turn_analyzer = create_session_smart_turn_analyzer(sample_rate=AUDIO_IN_SAMPLE_RATE)
+            session_metrics.log_event(
+                "smart_turn_initialized",
+                duration_ms=round((time.perf_counter() - st_start) * 1000.0, 2),
+            )
+        except Exception as exc:
+            smart_turn_analyzer = None
+            session_metrics.log_event(
+                "smart_turn_init_failed",
+                exception_type=type(exc).__name__,
+            )
+
     # Independent conversation context per session with dynamic agent prompt.
     system_prompt = compose_system_prompt(agent_config)
     context = LLMContext(messages=[{"role": "system", "content": system_prompt}])
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
-            user_turn_strategies=build_turn_strategies(enable_vad=settings.enable_vad),
+            user_turn_strategies=build_turn_strategies(
+                enable_vad=settings.enable_vad,
+                enable_turnsense=settings.enable_turnsense,
+                turnsense_state=turnsense_state,
+                smart_turn_analyzer=smart_turn_analyzer,
+            ),
             vad_analyzer=vad_analyzer,
             user_turn_stop_timeout=3.0,
         ),
@@ -1378,6 +1696,12 @@ def build_voice_pipeline(
         session_id=session_id,
         session_metrics=session_metrics,
         enable_interruption=settings.enable_interruption,
+        enable_turnsense=settings.enable_turnsense,
+        turnsense_state=turnsense_state,
+        candidate_timeout_ms=settings.turnsense_candidate_timeout_ms,
+        pause_delay_ms=settings.turnsense_pause_delay_ms,
+        max_pause_ms=settings.turnsense_max_pause_ms,
+        min_speech_ms=settings.turnsense_min_speech_ms,
     )
     pre_llm_tap = _PreLLMEventProcessor(
         session_id=session_id,
@@ -1393,6 +1717,7 @@ def build_voice_pipeline(
         session_id=session_id,
         session_metrics=session_metrics,
         context=context,
+        turnsense_state=turnsense_state,
     )
     post_tts_tap = _PostTTSEventProcessor(
         session_id=session_id,
@@ -1442,10 +1767,13 @@ def build_voice_pipeline(
         if isinstance(strategy, VADUserTurnStartStrategy):
             session_metrics.log_event("vad_speech_started", turn_id=turn_id)
             if settings.enable_interruption:
-                await inbound_tap.trigger_interruption(
-                    source="vad_speech_onset",
-                    reason="vad_speech_onset",
-                )
+                if settings.enable_turnsense:
+                    await inbound_tap.start_interruption_candidate(source="vad_speech_onset")
+                else:
+                    await inbound_tap.trigger_interruption(
+                        source="vad_speech_onset",
+                        reason="vad_speech_onset",
+                    )
         await task.queue_frame(
             OutputTransportMessageUrgentFrame(
                 message=make_control_event(
@@ -1461,6 +1789,8 @@ def build_voice_pipeline(
         turn_id = session_metrics.ensure_user_turn()
         if settings.enable_vad:
             session_metrics.mark_vad_speech_stopped(turn_id)
+        if settings.enable_turnsense:
+            await inbound_tap.notify_vad_stopped()
         content = getattr(message, "content", None)
         if not isinstance(content, str) or not content.strip():
             session_metrics.abandon_turn(turn_id, reason="empty_transcript")
@@ -1484,4 +1814,5 @@ def build_voice_pipeline(
         stt=stt,
         llm=llm,
         tts=tts,
+        turnsense=turnsense_state,
     )
