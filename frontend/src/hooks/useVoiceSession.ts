@@ -10,6 +10,7 @@ import {
   AUDIO_FRAMING,
   GRACEFUL_DISCONNECT_TIMEOUT_MS,
   MAX_WS_BUFFERED_BYTES,
+  applyProviderStatusEvent,
   applyToolExecutionEvent,
   applyTranscriptEvent,
   createConnectionLifecycle,
@@ -20,6 +21,7 @@ import {
   parseServerEvent,
   type ConnectionState,
   type KnowledgeSourcesEvent,
+  type ProviderStatusEvent,
   type ToolExecutionEvent,
   type TranscriptEntry,
 } from "@/lib/voice/protocol";
@@ -36,6 +38,25 @@ export type HistoryPersistenceStatus =
   | "saved"
   | "failed";
 
+export interface AudioDiagnosticsSnapshot {
+  inputSampleRate: number | null;
+  outputSampleRate: number | null;
+  trackSampleRate: number | null;
+  channelCount: number | null;
+  echoCancellation: boolean | null;
+  noiseSuppression: boolean | null;
+  autoGainControl: boolean | null;
+  frameCount: number;
+  bytesSent: number;
+  droppedFrames: number;
+  wsBufferedMax: number;
+  rmsLevel: number;
+  peakLevel: number;
+  clippedSampleRatio: number;
+  silenceRatio: number;
+  frameJitterMaxMs: number;
+}
+
 export interface VoiceSessionState {
   connectionState: ConnectionState;
   isMuted: boolean;
@@ -45,11 +66,16 @@ export interface VoiceSessionState {
   transcripts: TranscriptEntry[];
   knowledgeByGeneration: Record<number, KnowledgeSourcesEvent>;
   toolsByGeneration: Record<number, ToolExecutionEvent[]>;
+  providerStatus: ProviderStatusEvent | null;
+  sttProviderStatus: ProviderStatusEvent | null;
+  audioDiagnostics: AudioDiagnosticsSnapshot | null;
   errorMessage: string | null;
   sessionId: string | null;
   lastSessionId: string | null;
   historyStatus: HistoryPersistenceStatus;
   elapsedSeconds: number;
+  remainingSeconds: number | null;
+  sessionWarning: string | null;
   connect: () => Promise<void>;
   disconnect: () => void;
   toggleMute: () => void;
@@ -101,12 +127,20 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
   const [toolsByGeneration, setToolsByGeneration] = useState<
     Record<number, ToolExecutionEvent[]>
   >({});
+  const [providerStatus, setProviderStatus] =
+    useState<ProviderStatusEvent | null>(null);
+  const [sttProviderStatus, setSttProviderStatus] =
+    useState<ProviderStatusEvent | null>(null);
+  const [audioDiagnostics, setAudioDiagnostics] =
+    useState<AudioDiagnosticsSnapshot | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [lastSessionId, setLastSessionId] = useState<string | null>(null);
   const [historyStatus, setHistoryStatus] =
     useState<HistoryPersistenceStatus>("none");
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const [remainingSeconds, setRemainingSeconds] = useState<number | null>(null);
+  const [sessionWarning, setSessionWarning] = useState<string | null>(null);
   const historyPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -176,6 +210,18 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     firstAudioReceivedAt: number | null;
     droppedFrames: number;
     congestionEvents: number;
+    sentFrames: number;
+    sentBytes: number;
+    wsBufferedMax: number;
+    lastFrameAt: number | null;
+    frameJitterMaxMs: number;
+    inputSampleRate: number | null;
+    outputSampleRate: number | null;
+    trackSampleRate: number | null;
+    channelCount: number | null;
+    echoCancellation: boolean | null;
+    noiseSuppression: boolean | null;
+    autoGainControl: boolean | null;
   }>({
     connectClickedAt: null,
     disconnectRequestedAt: null,
@@ -183,6 +229,18 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     firstAudioReceivedAt: null,
     droppedFrames: 0,
     congestionEvents: 0,
+    sentFrames: 0,
+    sentBytes: 0,
+    wsBufferedMax: 0,
+    lastFrameAt: null,
+    frameJitterMaxMs: 0,
+    inputSampleRate: null,
+    outputSampleRate: null,
+    trackSampleRate: null,
+    channelCount: null,
+    echoCancellation: null,
+    noiseSuppression: null,
+    autoGainControl: null,
   });
 
   const setStateSafe = useCallback((next: ConnectionState) => {
@@ -379,6 +437,8 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
         setIsProcessing(false);
         setIsSpeaking(false);
         setSessionId(null);
+        setProviderStatus(null);
+        setSttProviderStatus(null);
 
         if (options?.error !== undefined) {
           setErrorMessage(options.error);
@@ -527,6 +587,18 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
       firstAudioReceivedAt: null,
       droppedFrames: 0,
       congestionEvents: 0,
+      sentFrames: 0,
+      sentBytes: 0,
+      wsBufferedMax: 0,
+      lastFrameAt: null,
+      frameJitterMaxMs: 0,
+      inputSampleRate: null,
+      outputSampleRate: null,
+      trackSampleRate: null,
+      channelCount: null,
+      echoCancellation: null,
+      noiseSuppression: null,
+      autoGainControl: null,
     };
 
     cancelHistoryPolling();
@@ -534,7 +606,10 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     setTranscripts([]);
     setKnowledgeByGeneration({});
     setToolsByGeneration({});
+    setAudioDiagnostics(null);
     setElapsedSeconds(0);
+    setRemainingSeconds(null);
+    setSessionWarning(null);
     setIsProcessing(false);
     setIsSpeaking(false);
     setSessionId(null);
@@ -669,6 +744,29 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     workletNode.connect(sinkGain);
     sinkGain.connect(audioCtx.destination);
 
+    timingsRef.current.inputSampleRate = audioCtx.sampleRate;
+    timingsRef.current.outputSampleRate = 16000;
+    timingsRef.current.trackSampleRate =
+      typeof trackSettings.sampleRate === "number"
+        ? trackSettings.sampleRate
+        : null;
+    timingsRef.current.channelCount =
+      typeof trackSettings.channelCount === "number"
+        ? trackSettings.channelCount
+        : null;
+    timingsRef.current.echoCancellation =
+      typeof trackSettings.echoCancellation === "boolean"
+        ? trackSettings.echoCancellation
+        : null;
+    timingsRef.current.noiseSuppression =
+      typeof trackSettings.noiseSuppression === "boolean"
+        ? trackSettings.noiseSuppression
+        : null;
+    timingsRef.current.autoGainControl =
+      typeof trackSettings.autoGainControl === "boolean"
+        ? trackSettings.autoGainControl
+        : null;
+
     devLog("microphone_initialized", {
       audioContextSampleRate: audioCtx.sampleRate,
       trackSampleRate: trackSettings.sampleRate ?? null,
@@ -698,12 +796,89 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
       if (isStale()) return;
       const data = event.data;
       if (!(data instanceof ArrayBuffer)) {
+        if (data && typeof data === "object") {
+          const msg = data as Record<string, unknown>;
+          if (msg.type === "ready") {
+            timingsRef.current.inputSampleRate =
+              typeof msg.inputSampleRate === "number"
+                ? msg.inputSampleRate
+                : timingsRef.current.inputSampleRate;
+            timingsRef.current.outputSampleRate =
+              typeof msg.outputSampleRate === "number"
+                ? msg.outputSampleRate
+                : timingsRef.current.outputSampleRate;
+            devLog("worklet_ready", {
+              inputSampleRate: timingsRef.current.inputSampleRate,
+              outputSampleRate: timingsRef.current.outputSampleRate,
+              frameSamples:
+                typeof msg.frameSamples === "number" ? msg.frameSamples : null,
+              filterTaps:
+                typeof msg.filterTaps === "number" ? msg.filterTaps : null,
+            });
+          } else if (msg.type === "stats") {
+            const frameCount =
+              typeof msg.frameCount === "number" && msg.frameCount > 0
+                ? msg.frameCount
+                : 0;
+            const sampleCount =
+              typeof msg.sampleCount === "number" && msg.sampleCount > 0
+                ? msg.sampleCount
+                : 1;
+            const clippedSamples =
+              typeof msg.clippedSamples === "number" ? msg.clippedSamples : 0;
+            const silentFrames =
+              typeof msg.silentFrames === "number" ? msg.silentFrames : 0;
+            setAudioDiagnostics({
+              inputSampleRate: timingsRef.current.inputSampleRate,
+              outputSampleRate: timingsRef.current.outputSampleRate,
+              trackSampleRate: timingsRef.current.trackSampleRate,
+              channelCount: timingsRef.current.channelCount,
+              echoCancellation: timingsRef.current.echoCancellation,
+              noiseSuppression: timingsRef.current.noiseSuppression,
+              autoGainControl: timingsRef.current.autoGainControl,
+              frameCount: timingsRef.current.sentFrames,
+              bytesSent: timingsRef.current.sentBytes,
+              droppedFrames: timingsRef.current.droppedFrames,
+              wsBufferedMax: timingsRef.current.wsBufferedMax,
+              rmsLevel:
+                typeof msg.rmsLevel === "number"
+                  ? Number(msg.rmsLevel.toFixed(4))
+                  : 0,
+              peakLevel:
+                typeof msg.peakLevel === "number"
+                  ? Number(msg.peakLevel.toFixed(4))
+                  : 0,
+              clippedSampleRatio: Number(
+                (clippedSamples / sampleCount).toFixed(5),
+              ),
+              silenceRatio:
+                frameCount > 0
+                  ? Number((silentFrames / frameCount).toFixed(3))
+                  : 0,
+              frameJitterMaxMs: Number(
+                timingsRef.current.frameJitterMaxMs.toFixed(2),
+              ),
+            });
+          }
+        }
         return;
       }
       if (!isReadyToStreamRef.current || isMutedRef.current) return;
 
       const ws = socketRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+      const now = performance.now();
+      if (timingsRef.current.lastFrameAt !== null) {
+        const jitter = Math.abs(now - timingsRef.current.lastFrameAt - 20);
+        if (jitter > timingsRef.current.frameJitterMaxMs) {
+          timingsRef.current.frameJitterMaxMs = jitter;
+        }
+      }
+      timingsRef.current.lastFrameAt = now;
+      if (ws.bufferedAmount > timingsRef.current.wsBufferedMax) {
+        timingsRef.current.wsBufferedMax = ws.bufferedAmount;
+      }
 
       // Bounded outbound backpressure: drop frames rather than accumulating stale audio.
       if (ws.bufferedAmount + data.byteLength > MAX_WS_BUFFERED_BYTES) {
@@ -722,6 +897,8 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
       }
 
       ws.send(data);
+      timingsRef.current.sentFrames++;
+      timingsRef.current.sentBytes += data.byteLength;
       if (!timingsRef.current.firstMicFrameSent) {
         timingsRef.current.firstMicFrameSent = true;
         devLog("first_mic_frame_sent", {
@@ -830,8 +1007,25 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           setSessionId(parsed.session_id);
 
           const startedAt = Date.now();
+          const expiresAtMs =
+            typeof parsed.session_expires_at_ms === "number"
+              ? parsed.session_expires_at_ms
+              : typeof parsed.max_duration_seconds === "number"
+                ? startedAt + parsed.max_duration_seconds * 1000
+                : null;
+          if (expiresAtMs !== null) {
+            setRemainingSeconds(Math.max(0, Math.ceil((expiresAtMs - startedAt) / 1000)));
+          }
           durationIntervalRef.current = setInterval(() => {
-            setElapsedSeconds(Math.floor((Date.now() - startedAt) / 1000));
+            const nowMs = Date.now();
+            setElapsedSeconds(Math.floor((nowMs - startedAt) / 1000));
+            if (expiresAtMs !== null) {
+              const rem = Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
+              setRemainingSeconds(rem);
+              if (rem <= 30 && rem > 0) {
+                setSessionWarning(`Session ends in ${rem} seconds.`);
+              }
+            }
           }, 1000);
 
           devLog("session_ready", {
@@ -971,7 +1165,12 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
             });
           }
           setTranscripts((prev) =>
-            markTranscriptInterrupted(prev, parsed.session_id, genId),
+            markTranscriptInterrupted(
+              prev,
+              parsed.session_id,
+              genId,
+              parsed.reason,
+            ),
           );
           if (parsed.reason === "stop_command") {
             setIsProcessing(false);
@@ -1033,6 +1232,28 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           });
           break;
         }
+        case "provider_status": {
+          if (parsed.component === "stt") {
+            setSttProviderStatus((prev) =>
+              applyProviderStatusEvent(prev, parsed, activeSessionIdRef.current),
+            );
+          } else {
+            setProviderStatus((prev) =>
+              applyProviderStatusEvent(prev, parsed, activeSessionIdRef.current),
+            );
+          }
+          if (parsed.status === "unavailable") {
+            setIsProcessing(false);
+          }
+          break;
+        }
+        case "session_duration_warning": {
+          setRemainingSeconds(parsed.remaining_seconds);
+          setSessionWarning(
+            `Session ends in ${parsed.remaining_seconds} seconds.`,
+          );
+          break;
+        }
         case "error": {
           receivedTerminalError = true;
           const message = mapErrorCodeToMessage(parsed.code, parsed.message);
@@ -1059,8 +1280,10 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
           } else if (endedSessionId && parsed.history_status === "pending") {
             startHistoryPolling(endedSessionId);
           }
-          if (parsed.reason === "timeout") {
+          if (parsed.reason === "timeout" || parsed.reason === "max_duration_reached") {
             receivedTerminalError = true;
+            setRemainingSeconds(0);
+            setSessionWarning(null);
             releaseResources({
               nextState: "error",
               error: mapErrorCodeToMessage("session_timeout"),
@@ -1115,6 +1338,7 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
       setKnowledgeByGeneration({});
       setToolsByGeneration({});
       setTranscripts([]);
+      setProviderStatus(null);
     }
     if (agentChanged || !accessToken) {
       cancelHistoryPolling();
@@ -1155,11 +1379,16 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     transcripts,
     knowledgeByGeneration,
     toolsByGeneration,
+    providerStatus,
+    sttProviderStatus,
+    audioDiagnostics,
     errorMessage,
     sessionId,
     lastSessionId,
     historyStatus,
     elapsedSeconds,
+    remainingSeconds,
+    sessionWarning,
     connect,
     disconnect,
     toggleMute,

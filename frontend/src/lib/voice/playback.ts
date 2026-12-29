@@ -120,6 +120,7 @@ export class PCMPlaybackManager {
   private readonly cancelledGenerationIds = new Set<number>();
   private readonly endBoundaryGenerationIds = new Set<number>();
   private readonly acknowledgedGenerationIds = new Set<number>();
+  private readonly receivedAudioGenerationIds = new Set<number>();
   private minValidGenerationId = 0;
   private staleFramesRejectedCount = 0;
   private nextStartTime = 0;
@@ -153,6 +154,7 @@ export class PCMPlaybackManager {
       this.cancelledGenerationIds.clear();
       this.endBoundaryGenerationIds.clear();
       this.acknowledgedGenerationIds.clear();
+      this.receivedAudioGenerationIds.clear();
     }
   }
 
@@ -344,6 +346,8 @@ export class PCMPlaybackManager {
     if (!this.endBoundaryGenerationIds.has(generationId)) return;
     if (this.cancelledGenerationIds.has(generationId)) return;
     if (this.acknowledgedGenerationIds.has(generationId)) return;
+    // Fail-closed: never fabricate playback_completed for a zero-audio generation.
+    if (!this.receivedAudioGenerationIds.has(generationId)) return;
     if (this.hasActiveNodesForGeneration(generationId)) return;
     this.acknowledgedGenerationIds.add(generationId);
     if (this.acknowledgedGenerationIds.size > MAX_CANCELLED_GENERATIONS) {
@@ -588,6 +592,14 @@ export class PCMPlaybackManager {
 
     const float32 = decodePCM16LEToFloat32(buffer);
     if (float32.length === 0) return false;
+
+    if (generationId !== undefined && Number.isInteger(generationId) && generationId > 0) {
+      this.receivedAudioGenerationIds.add(generationId);
+      if (this.receivedAudioGenerationIds.size > MAX_CANCELLED_GENERATIONS) {
+        const oldest = this.receivedAudioGenerationIds.values().next().value;
+        if (oldest !== undefined) this.receivedAudioGenerationIds.delete(oldest);
+      }
+    }
 
     // While paused for speculative TurnSense evaluation, buffer incoming chunks
     // for the paused generation without starting audible playback.

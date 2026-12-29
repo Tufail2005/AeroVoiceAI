@@ -141,11 +141,14 @@ def test_default_services_configuration_and_groq_reasoning_effort() -> None:
     assert stt._encoding == "linear16"
     assert stt._channels == 1
 
-    assert isinstance(llm, GroqLLMService)
-    assert llm._settings.model == "openai/gpt-oss-20b"
-    assert llm._settings.reasoning_effort == "low"
-    params = llm.build_chat_completion_params(
-        {"messages": [{"role": "user", "content": "Hi"}], "tools": None, "tool_choice": None}
+    from app.voice.llm_provider import ResilientLLMService
+
+    assert isinstance(llm, ResilientLLMService)
+    assert llm.active_provider == "groq"
+    assert llm.active_model == "openai/gpt-oss-20b"
+    params = llm._build_params(
+        llm._targets[0],
+        {"messages": [{"role": "user", "content": "Hi"}]},
     )
     assert params["reasoning_effort"] == "low"
 
@@ -259,6 +262,8 @@ async def test_post_tts_captures_pipecat_ttfb_metrics_frame() -> None:
     from app.voice.pipeline import _PostTTSEventProcessor
 
     metrics = SessionMetrics(session_id="sess-ttfb-frame")
+    rec = metrics.start_generation(turn_id=1)
+    rec.tts_first_text_at = 1.0
     proc = _PostTTSEventProcessor(
         session_id="sess-ttfb-frame",
         session_metrics=metrics,

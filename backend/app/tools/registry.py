@@ -6,6 +6,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.tools.schemas import (
+    CancelAppointmentInput,
     CheckAppointmentAvailabilityInput,
     PrepareAppointmentBookingInput,
     PropertyReferenceInput,
@@ -37,9 +38,14 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_name="check_appointment_availability",
         display_name="Check appointment availability",
         description=(
-            "Check live dental appointment slots for a requested date, optional service "
-            "(General consultation, Dental cleaning, Root canal consultation), time period "
-            "(morning, afternoon, evening), or provider."
+            "Check live dental appointment slots in one query. ONLY call when the user "
+            "explicitly asks about appointment times, availability, scheduling, or booking "
+            "(or follows up on an active booking flow). Do NOT call merely because the user "
+            "mentions a symptom or dental problem such as a cavity or toothache. For exact-date "
+            "requests pass date_text (e.g. 'tomorrow', 'next Monday', '2026-12-28'). For open-ended "
+            "requests like 'when is your next available appointment?' or 'when do you have "
+            "availability?', pass date_text='next available' with search_days=7 to find "
+            "the earliest upcoming openings in a single call instead of calling repeatedly."
         ),
         domain="dental",
         classification="read_only",
@@ -49,7 +55,10 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         json_properties={
             "date_text": {
                 "type": "string",
-                "description": "Requested date such as 'today', 'tomorrow', 'next Monday', or '2026-12-28'.",
+                "description": (
+                    "Requested date ('today', 'tomorrow', 'next Monday', '2026-12-28') "
+                    "or 'next available' for the earliest upcoming openings."
+                ),
             },
             "service_name": {
                 "type": "string",
@@ -67,6 +76,10 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "provider_name": {
                 "type": "string",
                 "description": "Optional dentist name.",
+            },
+            "search_days": {
+                "type": "integer",
+                "description": "Number of consecutive days to search (1 for exact date, up to 7 for next-available range).",
             },
         },
         required_fields=("date_text",),
@@ -127,13 +140,44 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         requires_tools=("check_appointment_availability", "prepare_appointment_booking"),
         llm_callable=False,
     ),
+    "cancel_appointment": ToolSpec(
+        tool_name="cancel_appointment",
+        display_name="Cancel appointment",
+        description="Cancel an eligible confirmed appointment after explicit caller approval.",
+        domain="dental",
+        classification="confirmation_required",
+        input_model=CancelAppointmentInput,
+        timeout_seconds=8.0,
+        requires_tools=(
+            "check_appointment_availability",
+            "prepare_appointment_booking",
+            "book_appointment",
+        ),
+        llm_callable=True,
+        json_properties={
+            "booking_reference": {
+                "type": "string",
+                "description": (
+                    "Optional booking reference (only for disambiguating appointments confirmed "
+                    "during this current voice session)."
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "description": "Optional brief reason for the cancellation request.",
+            },
+        },
+        required_fields=(),
+    ),
     "search_properties": ToolSpec(
         tool_name="search_properties",
         display_name="Search properties",
         description=(
             "Search live real estate listings by city, location, bedroom count (BHK), "
             "minimum/maximum budget in INR (accepts '60 lakh', '1.5 crore', or integer rupees), "
-            "property type, furnishing status, and availability."
+            "property type, furnishing status, and availability. ONLY call when the user explicitly "
+            "asks to search, view, or filter properties — never merely because they mention a city "
+            "or personal background."
         ),
         domain="real_estate",
         classification="read_only",

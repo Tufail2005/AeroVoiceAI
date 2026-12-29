@@ -2,10 +2,10 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { AgentForm } from "@/components/AgentForm";
+import { AgentCreationWizard } from "@/components/AgentCreationWizard";
 import { AppShell } from "@/components/AppShell";
 import { useAuth } from "@/components/AuthProvider";
-import { api, type AgentPayload, type VoiceOption } from "@/lib/api";
+import { api, type VoiceOption } from "@/lib/api";
 
 function NewAgentContent() {
   const router = useRouter();
@@ -25,18 +25,12 @@ function NewAgentContent() {
       .finally(() => setLoading(false));
   }, [accessToken]);
 
-  const handleCreate = async (payload: AgentPayload) => {
-    if (!accessToken) return;
-    await api.createAgent(accessToken, payload);
-    router.push("/agents");
-  };
-
   return (
-    <div className="max-w-3xl mx-auto flex flex-col gap-6">
+    <div className="max-w-4xl mx-auto flex flex-col gap-6">
       <div>
         <h1 className="text-2xl font-bold text-white">Create Agent</h1>
         <p className="text-sm text-gray-400 mt-1">
-          Define your agent&apos;s instructions, greeting, and English voice.
+          Configure details, voice, optional knowledge documents, and tools in one guided flow.
         </p>
       </div>
 
@@ -46,19 +40,16 @@ function NewAgentContent() {
         </div>
       )}
 
-      {loading ? (
+      {loading || !accessToken ? (
         <div className="rounded-2xl border border-gray-800 bg-gray-900 p-8 text-center text-sm text-gray-400 font-mono">
           Loading voice options…
         </div>
       ) : (
-        <div className="rounded-2xl border border-gray-800 bg-gray-900 p-6 sm:p-8">
-          <AgentForm
-            voices={voices}
-            submitLabel="Create Agent"
-            onSubmit={handleCreate}
-            onCancel={() => router.push("/agents")}
-          />
-        </div>
+        <AgentCreationWizard
+          accessToken={accessToken}
+          voices={voices}
+          onCancel={() => router.push("/agents")}
+        />
       )}
     </div>
   );

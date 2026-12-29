@@ -560,7 +560,7 @@ def test_ws_absolute_duration_overrides_idle_timeout() -> None:
             err_msg = json.loads(ws.receive_text())
             end_msg = json.loads(ws.receive_text())
         assert err_msg["code"] == "session_timeout"
-        assert end_msg["reason"] == "timeout"
+        assert end_msg["reason"] == "max_duration_reached"
         assert app.state.session_manager.active_sessions == 0
 
 

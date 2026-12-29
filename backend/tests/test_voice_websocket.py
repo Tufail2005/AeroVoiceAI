@@ -247,7 +247,7 @@ def test_session_timeout_emits_error_and_releases_slot() -> None:
             assert err["code"] == "session_timeout"
             end = json.loads(ws.receive_text())
             assert end["type"] == "session_end"
-            assert end["reason"] == "timeout"
+            assert end["reason"] == "max_duration_reached"
 
         assert client.get("/health").json()["active_sessions"] == 0
 

@@ -95,6 +95,7 @@ class PCMWebSocketSerializer(FrameSerializer):
         on_playback_paused: Callable[[int, int | None], None] | None = None,
         on_playback_resumed: Callable[[int, int | None], None] | None = None,
         on_playback_cleared: Callable[[int, int | None], None] | None = None,
+        audio_diagnostics: Any = None,
     ) -> None:
         super().__init__(
             params=FrameSerializer.InputParams(
@@ -120,6 +121,7 @@ class PCMWebSocketSerializer(FrameSerializer):
         self._on_playback_paused = on_playback_paused
         self._on_playback_resumed = on_playback_resumed
         self._on_playback_cleared = on_playback_cleared
+        self._audio_diagnostics = audio_diagnostics
 
     async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Convert allowlisted outbound Pipecat frames to framed PCM bytes or JSON text."""
@@ -180,7 +182,11 @@ class PCMWebSocketSerializer(FrameSerializer):
                 self._audio_rate_bytes = 0
             self._audio_rate_bytes += len(data)
             if self._audio_rate_bytes > self._max_inbound_audio_bytes_per_sec:
+                if self._audio_diagnostics is not None:
+                    self._audio_diagnostics.record_drop()
                 return []
+            if self._audio_diagnostics is not None:
+                self._audio_diagnostics.record_frame(data, sample_rate=self._audio_in_sample_rate)
             return [
                 InputAudioRawFrame(
                     audio=data,

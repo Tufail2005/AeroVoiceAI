@@ -309,6 +309,7 @@ async def test_multiple_tts_segments_retain_same_generation_identity() -> None:
     await proc.process_frame(TTSStoppedFrame(context_id="ctx-seg-2"), FrameDirection.DOWNSTREAM)
     assert g1.tts_completed_at is not None
     # Server transmission + browser playback acknowledgement finalize the generation.
+    metrics.record_audio_send_succeeded(g1.generation_id, 200)
     metrics.mark_server_tx_completed(g1.generation_id)
     assert g1.state == "awaiting_playback_ack"
     assert metrics.acknowledge_browser_playback_completed(g1.generation_id) is True

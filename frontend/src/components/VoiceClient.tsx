@@ -68,10 +68,15 @@ export default function VoiceClient({
     transcripts,
     knowledgeByGeneration,
     toolsByGeneration,
+    providerStatus,
+    sttProviderStatus,
+    audioDiagnostics,
     errorMessage,
     lastSessionId,
     historyStatus,
     elapsedSeconds,
+    remainingSeconds,
+    sessionWarning,
     connect,
     disconnect,
     toggleMute,
@@ -147,36 +152,56 @@ export default function VoiceClient({
   const renderToolEvents = (events: ToolExecutionEvent[]) => (
     <div className="mt-1.5 max-w-[85%] flex flex-col gap-1.5">
       {events.map((ev, idx) => {
-        const isConfirmReq = ev.type === "confirmation_required";
+        const isCancelReq =
+          ev.type === "confirmation_required" &&
+          ev.status === "cancellation_confirmation_required";
+        const isConfirmReq = ev.type === "confirmation_required" && !isCancelReq;
+        const isCancelled =
+          ev.type === "confirmation_resolved" && ev.status === "cancelled";
+        const isCancelDeclined =
+          ev.type === "confirmation_resolved" &&
+          ev.status === "cancellation_declined";
+        const isOutcomeUnknown =
+          ev.status === "outcome_unknown";
         const isFailed =
           ev.type === "tool_failed" ||
           ev.status === "failed" ||
           ev.status === "slot_conflict" ||
-          ev.status === "slot_unavailable";
+          ev.status === "slot_unavailable" ||
+          ev.status === "authorization_failed";
         const isBooked =
           ev.type === "confirmation_resolved" && ev.status === "booked";
-        const cardStyle = isConfirmReq
+        const cardStyle = isCancelReq || isConfirmReq
           ? "border-amber-500/40 bg-amber-950/30 text-amber-100"
-          : isFailed
+          : isFailed || isOutcomeUnknown
             ? "border-red-500/40 bg-red-950/30 text-red-100"
-            : isBooked
-              ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-100"
-              : "border-gray-700 bg-gray-900/90 text-gray-200";
+            : isCancelled
+              ? "border-sky-500/40 bg-sky-950/30 text-sky-100"
+              : isBooked || isCancelDeclined
+                ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-100"
+                : "border-gray-700 bg-gray-900/90 text-gray-200";
+        const heading = isCancelReq
+          ? "Cancellation approval required"
+          : isConfirmReq
+            ? "Booking confirmation required"
+            : isCancelled
+              ? "Appointment cancelled"
+              : isCancelDeclined
+                ? "Appointment kept"
+                : isOutcomeUnknown
+                  ? "Outcome unverified"
+                  : isBooked
+                    ? "Appointment confirmed"
+                    : ev.tool_display_name;
         return (
           <div
             key={`${ev.tool_call_id ?? ev.type}-${idx}`}
             className={`rounded-xl border px-3 py-2 text-xs font-mono flex flex-col gap-0.5 ${cardStyle}`}
           >
-            <span className="font-semibold">
-              {isConfirmReq
-                ? "Booking confirmation required"
-                : isBooked
-                  ? "Appointment confirmed"
-                  : ev.tool_display_name}
-            </span>
+            <span className="font-semibold">{heading}</span>
             {ev.summary && <span className="text-[11px] opacity-90">{ev.summary}</span>}
             {ev.booking_reference && !ev.summary?.includes(ev.booking_reference) && (
-              <span className="text-[11px] text-emerald-300">
+              <span className={`text-[11px] ${isCancelled ? "text-sky-300" : "text-emerald-300"}`}>
                 Reference: {ev.booking_reference}
               </span>
             )}
@@ -230,6 +255,7 @@ export default function VoiceClient({
           {connectionState === "ready" && (
             <span className="text-gray-400 tabular-nums border border-gray-800 rounded-md px-2 py-0.5">
               {formatDuration(elapsedSeconds)}
+              {remainingSeconds !== null ? ` · ${formatDuration(remainingSeconds)} left` : ""}
             </span>
           )}
         </div>
@@ -294,7 +320,81 @@ export default function VoiceClient({
               {Object.keys(knowledgeByGeneration).length} / {Object.values(toolsByGeneration).flat().length}
             </span>
           </div>
+          <div className="col-span-2 sm:col-span-4 border-t border-gray-800/80 pt-2 flex flex-wrap gap-x-4 gap-y-1">
+            <span>
+              <span className="text-gray-500">STT: </span>
+              <span className="text-white">
+                {sttProviderStatus && sttProviderStatus.status !== "unavailable"
+                  ? `${sttProviderStatus.provider} / ${sttProviderStatus.model}${sttProviderStatus.fallback_active ? " (fallback)" : ""}`
+                  : sttProviderStatus?.status === "unavailable"
+                    ? "temporarily unavailable"
+                    : "default"}
+              </span>
+            </span>
+            <span>
+              <span className="text-gray-500">Model: </span>
+              <span className="text-white">
+                {providerStatus && providerStatus.status !== "unavailable"
+                  ? `${providerStatus.provider} / ${providerStatus.model}`
+                  : providerStatus?.status === "unavailable"
+                    ? "temporarily unavailable"
+                    : "default"}
+              </span>
+            </span>
+            {providerStatus?.fallback_active && (
+              <span
+                className={
+                  providerStatus.status === "unavailable"
+                    ? "text-red-300"
+                    : "text-amber-300"
+                }
+              >
+                {providerStatus.status === "unavailable"
+                  ? "Provider unavailable (recoverable)"
+                  : `Fallback active${providerStatus.reason ? ` (${providerStatus.reason})` : ""}`}
+              </span>
+            )}
+          </div>
+          {audioDiagnostics && (
+            <div className="col-span-2 sm:col-span-4 border-t border-gray-800/80 pt-2 flex flex-wrap gap-x-4 gap-y-1 text-[10px] text-gray-400">
+              <span>
+                Rate: {audioDiagnostics.inputSampleRate ?? "?"}→{audioDiagnostics.outputSampleRate ?? "?"} Hz
+              </span>
+              <span>
+                Frames: {audioDiagnostics.frameCount} (drop {audioDiagnostics.droppedFrames})
+              </span>
+              <span>
+                RMS: {audioDiagnostics.rmsLevel.toFixed(3)} / Peak: {audioDiagnostics.peakLevel.toFixed(2)}
+              </span>
+              <span>
+                Clip: {(audioDiagnostics.clippedSampleRatio * 100).toFixed(2)}% / Sil: {(audioDiagnostics.silenceRatio * 100).toFixed(0)}%
+              </span>
+              <span>
+                Jitter max: {audioDiagnostics.frameJitterMaxMs.toFixed(1)} ms / WS buf: {audioDiagnostics.wsBufferedMax} B
+              </span>
+            </div>
+          )}
         </aside>
+      )}
+
+      {/* Session expiration warning banner */}
+      {connectionState === "ready" && sessionWarning && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-4 py-3 text-sm text-amber-100"
+        >
+          {sessionWarning}
+        </div>
+      )}
+
+      {/* Recoverable provider warning banner */}
+      {providerStatus?.status === "unavailable" && !errorMessage && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-500/40 bg-amber-950/35 px-4 py-3 text-sm text-amber-100"
+        >
+          The AI response provider is temporarily unavailable. Please wait a moment and try speaking again.
+        </div>
       )}
 
       {/* Error banner */}

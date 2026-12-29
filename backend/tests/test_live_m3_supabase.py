@@ -30,10 +30,13 @@ from app.rag.ingestion import DocumentIngestionCoordinator
 from app.rag.retrieval import HybridRetriever
 from app.rag.storage import SupabaseStorageClient, build_storage_path
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("RUN_LIVE_SUPABASE_TESTS") != "1",
-    reason="Set RUN_LIVE_SUPABASE_TESTS=1 to run live Supabase + Gemini M3 tests.",
-)
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        os.getenv("RUN_LIVE_SUPABASE_TESTS") != "1",
+        reason="Set RUN_LIVE_SUPABASE_TESTS=1 to run live Supabase + Gemini M3 tests.",
+    ),
+]
 
 
 async def _create_temp_user(supa_url: str, secret_key: str, email: str, password: str) -> uuid.UUID:

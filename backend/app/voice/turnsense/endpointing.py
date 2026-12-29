@@ -40,6 +40,13 @@ _INCOMPLETE_EXACT_STEMS = frozenset(
         "hold on",
         "wait",
         "wait please",
+        "and this",
+        "and this conversation",
+        "conversation",
+        "end this",
+        "i want to",
+        "can you",
+        "actually",
     }
 )
 
@@ -72,12 +79,40 @@ _INCOMPLETE_TRAILING_WORDS = frozenset(
         "would",
         "could",
         "should",
+        "have",
+        "has",
+        "had",
+        "haven't",
+        "hasn't",
+        "didn't",
+        "don't",
+        "can't",
+        "won't",
+        "wouldn't",
+        "couldn't",
+        "shouldn't",
+        "his",
+        "her",
+        "their",
+        "my",
+        "your",
+        "our",
+        "its",
+        "some",
+        "any",
+        "this",
+        "these",
+        "those",
+        "want",
+        "need",
+        "been",
         "like",
         "meant",
         "explain",
         "know",
         "ask",
         "book",
+        "spelled",
     }
 )
 
@@ -128,6 +163,8 @@ _COMPLETE_QUESTION_STARTERS = (
 )
 
 _NUMBER_CONTINUATION_RE = re.compile(r"(?:\bphone number is|\bnumber is|\bcall me at|\baddress is)\s+[\d\s\-()+]*$", re.I)
+_SPELLED_SEQ_RE = re.compile(r"^(?:[a-z]\s+){1,12}[a-z]$")
+_SPELLED_PROMPT_RE = re.compile(r"\b(?:spelled|spell(?:ing)?(?:\s+it)?)\s+(?:[a-z]\s*)+$")
 
 
 def _normalize(text: str) -> str:
@@ -168,6 +205,12 @@ def classify_endpoint(
     if _NUMBER_CONTINUATION_RE.search(stripped) and not stripped.endswith("."):
         return "continuation_number_or_address", "partial_number_or_address"
 
+    # Partial spelled-name sequences without terminal punctuation (e.g., "My name is spelled T U F").
+    if not stripped.endswith((".", "!", "?")) and (
+        _SPELLED_SEQ_RE.match(normalized) or _SPELLED_PROMPT_RE.search(normalized)
+    ):
+        return "incomplete_phrase", "partial_spelled_name"
+
     if normalized in _INCOMPLETE_EXACT_STEMS:
         return "incomplete_phrase", "incomplete_exact_stem"
 
@@ -206,14 +249,22 @@ def compute_adaptive_endpoint_timeout(
     max_inactivity_wait: float = 2.5,
     assistant_asked_question: bool = False,
     elapsed_hold: float = 0.0,
+    after_vad_stop: bool = False,
 ) -> tuple[float, EndpointCategory]:
-    """Compute bounded post-transcript wait duration for the detected endpoint category."""
+    """Compute bounded post-transcript wait duration for the detected endpoint category.
+
+    When ``after_vad_stop=True``, Silero VAD has already elapsed ``vad_stop_secs``
+    (typically 0.60 s) of silence, so complete utterances use a tighter floor
+    instead of stacking a duplicate full silence wait.
+    """
     category, _ = classify_endpoint(text, assistant_asked_question=assistant_asked_question)
 
     if category == "short_answer":
-        return min(base_timeout, 0.30), category
+        return min(base_timeout, 0.12 if after_vad_stop else 0.30), category
     if category == "complete_short_question":
-        return min(base_timeout, 0.35), category
+        return min(base_timeout, 0.15 if after_vad_stop else 0.35), category
+    if category == "complete_statement" and after_vad_stop:
+        return min(base_timeout, 0.20), category
     if category in ("incomplete_phrase", "continuation_number_or_address", "hesitation"):
         remaining_cap = max(0.0, max_inactivity_wait - max(0.0, elapsed_hold))
         desired = base_timeout + incomplete_extra_timeout

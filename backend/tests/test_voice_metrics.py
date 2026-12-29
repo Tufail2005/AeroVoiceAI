@@ -54,6 +54,8 @@ def test_pipecat_tts_ttfb_and_pipeline_built_metrics() -> None:
     assert build_ms >= 0.0
     assert ready_ms >= build_ms
 
+    rec = metrics.start_generation(turn_id=1)
+    rec.tts_first_text_at = 1.0
     metrics.record_tts_ttfb_ms(142.345)
     # First value wins for a given turn.
     metrics.record_tts_ttfb_ms(999.0)

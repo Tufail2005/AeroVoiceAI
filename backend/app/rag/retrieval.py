@@ -5,6 +5,8 @@ expansion, evidence-quality assessment, prompt-safe knowledge formatting, and
 lightweight numerical grounding verification.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import re
@@ -90,6 +92,411 @@ _GREETING_AND_FILLER_PHRASES = frozenset(
 
 _FOLLOWUP_PRONOUNS = frozenset({"it", "that", "this", "they", "them", "those", "these", "one", "same"})
 
+_ADAPTIVE_MULTIPART_RE = re.compile(
+    r"\b(?:and|also|plus|both|as well as|along with|in addition)\b"
+)
+_ADAPTIVE_EXCLUSION_RE = re.compile(
+    r"\b(?:exclud\w*|except\w*|not included|includ\w*|separate\w*|extra|additional|gst|tax|deposit|surcharge|"
+    r"hidden|crown|anesthesia|deductible|co-?pay|cap|limit\w*|only|per tooth|per month|annual|"
+    r"starting|starts? at|unless|subject to|non-?refund\w*|penalty|waiv\w*|restrict\w*|eligib\w*|"
+    r"maintenance|billed)\b",
+    re.IGNORECASE,
+)
+_ADAPTIVE_POLICY_RE = re.compile(
+    r"\b(?:policy|policies|cancel\w*|refund\w*|insurance|warrant\w*|guarantee|"
+    r"discount\w*|eligib\w*|requirement\w*|terms|condition\w*|reschedul\w*|penalty|no-?show)\b",
+    re.IGNORECASE,
+)
+_OPENING_HOURS_QUERY_RE = re.compile(
+    r"\b(?:open\w*|hours?|timings?|schedule|close\w*|holiday\w*|saturday\w*|sunday\w*|weekend\w*)\b",
+    re.IGNORECASE,
+)
+_OPENING_HOURS_EXCEPTION_RE = re.compile(
+    r"\b(?:except\w*|closed\b|saturday\w*|sunday\w*|weekend\w*|festival\w*|lunch\b|reduced\b|special hours|varies|half[- ]day|emergency only)\b",
+    re.IGNORECASE,
+)
+_CANCELLATION_RESTRICTION_RE = re.compile(
+    r"\b(?:cancel\w*|reschedul\w*|non-?refund\w*|notice|penalty|no-?show|forfeit\w*|late fee|restrict\w*)\b",
+    re.IGNORECASE,
+)
+_PRICE_QUERY_RE = re.compile(
+    r"\b(?:price|pricing|cost|how much|fee|fees|charge|charges|rate|rent|maintenance|include|included|crown)\b",
+    re.IGNORECASE,
+)
+_DURATION_UNIT_RE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|visits?|sessions?)\b",
+    re.IGNORECASE,
+)
+# Words that signal a qualifier/exclusion but must NEVER by themselves establish topic relevance.
+_GENERIC_QUALIFIER_TERMS = frozenset(
+    {
+        "exclude", "excluded", "excludes", "excluding", "exclusion", "exclusions",
+        "include", "included", "includes", "including", "inclusion", "inclusions",
+        "except", "exception", "exceptions", "separate", "separately", "extra",
+        "additional", "only", "starts", "start", "starting", "cost", "costs",
+        "price", "prices", "pricing", "fee", "fees", "charge", "charges", "charged",
+        "billed", "policy", "policies", "terms", "condition", "conditions",
+        "restriction", "restrictions", "restricted", "limit", "limits", "limited",
+        "eligible", "eligibility", "required", "requires", "require", "notice",
+        "available", "clinic", "treatment", "service", "services", "appointment",
+        "appointments", "dental", "general", "per", "month", "year", "annual",
+    }
+)
+
+
+def _topic_terms(text: str) -> set[str]:
+    """Return substantive topic words excluding stop words and generic qualifier vocabulary."""
+    return {
+        w
+        for w in _normalize(text).split()
+        if len(w) >= 3 and w not in _STOP_WORDS and w not in _GENERIC_QUALIFIER_TERMS
+    }
+
+
+def _terms_match(source: set[str], target: set[str]) -> bool:
+    """Return True if two topic-term sets share an exact word or 4-char stem prefix."""
+    if not source or not target:
+        return False
+    if source & target:
+        return True
+    for s in source:
+        if len(s) < 4:
+            continue
+        sp = s[:4]
+        for t in target:
+            if len(t) >= 4 and (t.startswith(sp) or s.startswith(t[:4])):
+                return True
+    return False
+
+
+_TABLE_SUBJECT_RE = re.compile(
+    r"\b(?:service|treatment|procedure|item|plan|package)\s*:\s*([^|;\n]{2,48})",
+    re.IGNORECASE,
+)
+
+
+def _extract_subject_label(chunk: RetrievedChunk) -> str | None:
+    """Extract a normalized service/item label from structured table rows."""
+    m = _TABLE_SUBJECT_RE.search(chunk.content or "")
+    if m:
+        label = _normalize(m.group(1)).strip()
+        return label or None
+    if chunk.chunk_type == "table" and "|" in (chunk.content or ""):
+        first_col = _normalize((chunk.content or "").split("|", 1)[0]).strip()
+        if first_col and len(first_col.split()) <= 5 and not _CURRENCY_OR_PRICE_RE.search(first_col):
+            return first_col
+    return None
+
+
+def _price_numbers(text: str) -> set[str]:
+    """Extract normalized currency/price amounts, ignoring standalone durations like '60 minutes'."""
+    matches = " ".join(m.group(0) for m in _CURRENCY_OR_PRICE_RE.finditer(text))
+    if matches:
+        return extract_numbers(matches)
+    return set()
+
+
+def _is_topic_relevant(
+    candidate: RetrievedChunk,
+    *,
+    query_topics: set[str],
+    anchor_topics: set[str],
+    anchor: RetrievedChunk,
+    is_followup: bool,
+) -> bool:
+    """Check whether a lower-ranked candidate is actually about the queried/anchored topic."""
+    cand_topics = _topic_terms(f"{candidate.content} {candidate.section_title or ''}")
+    if query_topics and _terms_match(query_topics, cand_topics):
+        return True
+    # Follow-up queries ("Does that include treatment?") lack explicit subject terms;
+    # anchor to the top fused chunk's substantive topic terms.
+    if is_followup and anchor_topics and _terms_match(anchor_topics, cand_topics):
+        return True
+    # Same-document, same-section table row continuation.
+    if (
+        candidate.document_id == anchor.document_id
+        and candidate.section_title
+        and anchor.section_title
+        and candidate.section_title == anchor.section_title
+        and candidate.chunk_type == "table"
+    ):
+        return True
+    # Same-document section match only when the section itself matches a query topic.
+    if (
+        query_topics
+        and candidate.document_id == anchor.document_id
+        and candidate.section_title
+        and _terms_match(query_topics, _topic_terms(candidate.section_title))
+    ):
+        return True
+    return False
+
+
+def _is_material_qualifier(
+    candidate: RetrievedChunk,
+    *,
+    is_price_query: bool,
+    is_hours_query: bool,
+    is_policy_query: bool,
+) -> list[str]:
+    """Return the material qualifier tags present in a candidate chunk."""
+    tags: list[str] = []
+    text_blob = candidate.content
+    if _ADAPTIVE_EXCLUSION_RE.search(text_blob):
+        tags.append("evidence_exclusion")
+    if candidate.chunk_type == "table":
+        tags.append("table_row")
+    if is_hours_query and _OPENING_HOURS_EXCEPTION_RE.search(text_blob):
+        tags.append("opening_hour_exception")
+    if is_policy_query and _CANCELLATION_RESTRICTION_RE.search(text_blob):
+        tags.append("cancellation_restriction")
+    if is_price_query and _CURRENCY_OR_PRICE_RE.search(text_blob) and _ADAPTIVE_EXCLUSION_RE.search(text_blob):
+        if "evidence_exclusion" not in tags:
+            tags.append("evidence_exclusion")
+    return tags
+
+
+def select_adaptive_context(
+    chunks: list[RetrievedChunk],
+    *,
+    query: str,
+    target_k: int = 3,
+    max_k: int = 5,
+) -> tuple[list[RetrievedChunk], dict[str, Any]]:
+    """Select an adaptive, possibly non-contiguous subset of fused chunks preserving qualifiers.
+
+    Inspects all authorized fused candidates in ``chunks`` (separating inspection from
+    final context selection) without forcing expansion to ``max_k`` when lower-ranked
+    candidates contain unrelated exclusions, tables, or numbers. Keeps ``source_label``
+    sequential (``S1..Sn``) and flags ``evidence_truncated=True`` when relevant material
+    evidence exceeds ``max_k``.
+    """
+    if not chunks:
+        return [], {
+            "adaptive_k": 0,
+            "candidate_fused_k": 0,
+            "reason": "empty",
+            "signals": [],
+            "evidence_truncated": False,
+            "omitted_material_count": 0,
+        }
+
+    effective_max = max(1, min(max_k, len(chunks)))
+    effective_target = max(1, min(target_k, effective_max))
+    q_raw = (query or "").strip()
+    q_norm = _normalize(q_raw)
+    q_words = q_norm.split()
+    content_terms = {w for w in q_words if len(w) >= 3 and w not in _STOP_WORDS}
+    query_topics = _topic_terms(q_raw)
+
+    anchor = chunks[0]
+    anchor_topics = _topic_terms(f"{anchor.content} {anchor.section_title or ''}")
+
+    signals: list[str] = []
+    is_multipart = q_raw.count("?") >= 2 or (len(content_terms) >= 3 and bool(_ADAPTIVE_MULTIPART_RE.search(q_norm)))
+    is_policy_query = bool(_ADAPTIVE_POLICY_RE.search(q_norm))
+    is_exclusion_query = bool(_ADAPTIVE_EXCLUSION_RE.search(q_norm))
+    is_followup = len(q_words) <= 10 and any(w in _FOLLOWUP_PRONOUNS for w in q_words)
+    is_price_query = bool(_PRICE_QUERY_RE.search(q_norm))
+    is_hours_query = bool(_OPENING_HOURS_QUERY_RE.search(q_norm))
+
+    if is_multipart:
+        signals.append("multi_part")
+    if is_policy_query:
+        signals.append("policy")
+    if is_exclusion_query:
+        signals.append("exclusion_query")
+    if is_followup:
+        signals.append("followup")
+
+    # Detect conflicting currency/price amounts across ALL authorized fused candidates.
+    # Comparing normalized price values prevents unrelated durations (e.g. "60 minutes" vs
+    # "INR 4500") from being falsely flagged as price conflicts.
+    conflict_indices: set[int] = set()
+    conflict_detected = False
+    if len(chunks) >= 2:
+        prices_by_idx: list[set[str]] = [_price_numbers(c.content) for c in chunks]
+        for i in range(len(prices_by_idx)):
+            if not prices_by_idx[i]:
+                continue
+            for j in range(i + 1, len(prices_by_idx)):
+                if not prices_by_idx[j]:
+                    continue
+                if prices_by_idx[i] != prices_by_idx[j]:
+                    # Never flag different services in a pricing table (e.g. Consultation
+                    # vs. Root Canal) as conflicting prices for the same subject.
+                    subj_i = _extract_subject_label(chunks[i])
+                    subj_j = _extract_subject_label(chunks[j])
+                    if subj_i and subj_j and subj_i != subj_j:
+                        continue
+                    overlap = _jaccard_tokens(chunks[i].content, chunks[j].content)
+                    if overlap >= 0.18:
+                        conflict_detected = True
+                        conflict_indices.add(i)
+                        conflict_indices.add(j)
+    if conflict_detected:
+        signals.append("conflicting_evidence")
+
+    # Stage 1: Inspect ALL authorized fused candidates for topic-relevant material qualifiers.
+    material_indices: list[int] = []
+    for idx, cand in enumerate(chunks):
+        if idx == 0:
+            top_tags = _is_material_qualifier(
+                cand,
+                is_price_query=is_price_query,
+                is_hours_query=is_hours_query,
+                is_policy_query=is_policy_query,
+            )
+            if "table_row" in top_tags and "table_row" not in signals:
+                signals.append("table_row")
+            if (
+                "evidence_exclusion" in top_tags
+                and (is_price_query or is_policy_query or is_multipart or is_followup)
+                and "evidence_exclusion" not in signals
+            ):
+                signals.append("evidence_exclusion")
+            continue
+
+        relevant = _is_topic_relevant(
+            cand,
+            query_topics=query_topics,
+            anchor_topics=anchor_topics,
+            anchor=anchor,
+            is_followup=is_followup,
+        )
+        if idx in conflict_indices:
+            material_indices.append(idx)
+            continue
+        if not relevant:
+            continue
+
+        tags = _is_material_qualifier(
+            cand,
+            is_price_query=is_price_query,
+            is_hours_query=is_hours_query,
+            is_policy_query=is_policy_query,
+        )
+        if tags:
+            material_indices.append(idx)
+            for tag in tags:
+                if tag == "evidence_exclusion" and not (
+                    is_price_query or is_policy_query or is_multipart or is_followup or is_exclusion_query
+                ):
+                    continue
+                if tag not in signals:
+                    signals.append(tag)
+        elif is_followup or is_multipart or is_policy_query:
+            material_indices.append(idx)
+
+    # Stage 2: Select final context (non-contiguous when lower-ranked qualifiers matter).
+    selected_indices: list[int] = [0]
+    evidence_truncated = False
+    omitted_material_count = 0
+
+    if conflict_detected:
+        # Preserve existing safety behavior: expand to effective_max so all conflicting context stays visible.
+        selected_indices = list(range(effective_max))
+        reason = "expanded_max"
+    elif material_indices:
+        # Rank 1 + every topic-relevant material qualifier/continuation, in fused rank order.
+        for idx in material_indices:
+            if idx not in selected_indices:
+                if len(selected_indices) < effective_max:
+                    selected_indices.append(idx)
+                else:
+                    evidence_truncated = True
+                    omitted_material_count += 1
+        # For multi-part / policy queries where a same-document policy sibling wasn't explicitly tagged,
+        # keep headroom up to effective_target only with relevant chunks (no blind padding).
+        if is_multipart and len(selected_indices) < effective_max:
+            selected_docs = {(chunks[i].document_id, chunks[i].section_title) for i in selected_indices if chunks[i].section_title}
+            for idx in range(1, len(chunks)):
+                if len(selected_indices) >= effective_max:
+                    break
+                if idx in selected_indices:
+                    continue
+                c = chunks[idx]
+                if (c.document_id, c.section_title) in selected_docs and (
+                    _is_topic_relevant(
+                        c,
+                        query_topics=query_topics,
+                        anchor_topics=anchor_topics,
+                        anchor=anchor,
+                        is_followup=is_followup,
+                    )
+                    or bool(
+                        _is_material_qualifier(
+                            c,
+                            is_price_query=is_price_query,
+                            is_hours_query=is_hours_query,
+                            is_policy_query=is_policy_query,
+                        )
+                    )
+                ):
+                    selected_indices.append(idx)
+        reason = "limited_by_context_budget" if evidence_truncated else "evidence_preserved"
+        selected_indices.sort()
+    elif signals and any(s in signals for s in ("multi_part", "policy", "followup", "exclusion_query", "table_row")):
+        # Query carries multi-part/policy/followup/exclusion/table signals but no lower-ranked
+        # chunk matched as a distinct relevant qualifier -> keep compact target window.
+        desired_k = min(effective_max, effective_target)
+        selected_indices = list(range(desired_k))
+        reason = "expanded_signals"
+    else:
+        # Simple single-fact query: shrink when rank 1 strongly dominates.
+        top_terms = set(_normalize(anchor.content + " " + (anchor.section_title or "")).split())
+        matched_terms = sum(
+            1
+            for q in content_terms
+            if q in top_terms
+            or (len(q) >= 4 and any(t.startswith(q[:4]) or (len(t) >= 4 and q.startswith(t[:4])) for t in top_terms))
+        )
+        coverage = (matched_terms / len(content_terms)) if content_terms else 0.0
+        strong_top = anchor.semantic_distance is not None and anchor.semantic_distance <= 0.30
+        weak_second = (
+            len(chunks) >= 2
+            and chunks[1].semantic_distance is not None
+            and chunks[1].semantic_distance - (anchor.semantic_distance or 0.0) >= 0.14
+        )
+        if strong_top and coverage >= 0.75 and (len(chunks) == 1 or weak_second):
+            desired_k = 1
+            reason = "dominant_single_chunk"
+        elif strong_top and coverage >= 0.60:
+            desired_k = min(2, effective_target)
+            reason = "sufficient_compact"
+        else:
+            desired_k = effective_target
+            reason = "default_target"
+        selected_indices = list(range(desired_k))
+
+    # Re-label S1..Sn deterministically while preserving all provenance fields.
+    relabeled = [
+        RetrievedChunk(
+            chunk_id=chunks[i].chunk_id,
+            document_id=chunks[i].document_id,
+            document_title=chunks[i].document_title,
+            content=chunks[i].content,
+            page_start=chunks[i].page_start,
+            page_end=chunks[i].page_end,
+            section_title=chunks[i].section_title,
+            chunk_type=chunks[i].chunk_type,
+            numerical_status=chunks[i].numerical_status,
+            semantic_distance=chunks[i].semantic_distance,
+            fts_rank=chunks[i].fts_rank,
+            rrf_score=chunks[i].rrf_score,
+            source_label=f"S{out_idx}",
+        )
+        for out_idx, i in enumerate(selected_indices, start=1)
+    ]
+    return relabeled, {
+        "adaptive_k": len(relabeled),
+        "candidate_fused_k": len(chunks),
+        "reason": reason,
+        "signals": list(dict.fromkeys(signals)),
+        "evidence_truncated": evidence_truncated,
+        "omitted_material_count": omitted_material_count,
+    }
+
 
 @dataclass(frozen=True, slots=True)
 class RetrievedChunk:
@@ -144,12 +551,25 @@ class RetrievalResult:
     skip_reason: str | None = None
     error_code: str | None = None
     query_embedding_ms: float = 0.0
+    pool_acquire_ms: float = 0.0
+    tx_init_ms: float = 0.0
+    rls_setup_ms: float = 0.0
     vector_search_ms: float = 0.0
     full_text_search_ms: float = 0.0
+    tx_cleanup_ms: float = 0.0
     fusion_ms: float = 0.0
     retrieval_total_ms: float = 0.0
+    retrieval_first_candidates_ms: float = 0.0
+    retrieval_sufficient_evidence_ms: float = 0.0
+    degraded_mode: str | None = None
     semantic_candidates: int = 0
     fts_candidates: int = 0
+    fused_candidate_count: int = 0
+    selected_context_count: int = 0
+    estimated_context_tokens: int = 0
+    adaptive_selection_reason: str = "disabled"
+    adaptive_signals: list[str] = field(default_factory=list)
+    cache_hit: bool = False
 
 
 def _normalize(raw: str) -> str:
@@ -160,21 +580,25 @@ def should_retrieve(user_text: str, *, has_ready_documents: bool = True) -> tupl
     """Lightweight English routing deciding whether a committed turn needs RAG."""
     if not has_ready_documents:
         return False, "no_ready_documents"
-    norm = _normalize(user_text)
-    if not norm:
-        return False, "empty_utterance"
-    if norm in _SESSION_MEMORY_PHRASES or norm.startswith(("what was my ", "do you remember my ", "repeat my ")):
-        return False, "session_memory"
-    if norm in _GREETING_AND_FILLER_PHRASES:
-        return False, "greeting_or_filler"
-    words = norm.split()
-    # Very short pure acknowledgements / greetings without domain terms.
-    if len(words) <= 2 and all(w in {"hi", "hello", "hey", "ok", "okay", "thanks", "bye", "yes", "no", "sure", "great", "please", "wait", "stop"} for w in words):
-        return False, "greeting_or_filler"
-    return True, None
+    from app.voice.routing import route_utterance
+
+    decision = route_utterance(
+        user_text,
+        is_final=True,
+        has_ready_documents=has_ready_documents,
+    )
+    skip = decision.skip_reason
+    if skip in ("greeting_or_small_talk", "contextual_acknowledgement", "explicit_stop_pause"):
+        skip = "greeting_or_filler"
+    return decision.should_retrieve, skip
 
 
-def expand_followup_query(user_text: str, recent_messages: list[dict[str, Any]]) -> str:
+def expand_followup_query(
+    user_text: str,
+    recent_messages: list[dict[str, Any]],
+    *,
+    subject: str | None = None,
+) -> str:
     """Expand short pronoun-based follow-up questions using recent user context.
 
     Never mutates conversation history; returns a bounded query string only.
@@ -184,6 +608,11 @@ def expand_followup_query(user_text: str, recent_messages: list[dict[str, Any]])
     is_followup = len(words) <= 10 and any(w in _FOLLOWUP_PRONOUNS for w in words)
     if not is_followup:
         return user_text.strip()
+
+    # If the caller asks a vague cost follow-up ("How much will it cost?") right after
+    # mentioning a symptom without naming a specific treatment, anchor to consultation fee.
+    if subject and subject.strip():
+        return f"{subject.strip()} {user_text.strip()}"[:400]
 
     # Find the most recent substantive user message prior to the current one.
     prev_user_texts: list[str] = []
@@ -285,6 +714,19 @@ def rrf_fuse(
     return selected
 
 
+_STOP_WORDS = frozenset(
+    {
+        "the", "and", "for", "how", "much", "does", "what", "are", "you", "can",
+        "tell", "about", "with", "have", "that", "this", "your", "our", "from",
+        "will", "would", "could", "should", "there", "their", "they", "them",
+        "was", "were", "has", "had", "been", "being", "any", "all", "but",
+        "not", "just", "please", "want", "need", "know", "give", "say", "is",
+        "in", "on", "at", "to", "of", "by", "or", "an", "as", "be", "if",
+        "it", "me", "my", "we", "do", "so", "up", "us",
+    }
+)
+
+
 def assess_evidence(
     chunks: list[RetrievedChunk],
     *,
@@ -309,8 +751,10 @@ def assess_evidence(
     has_agreement = any(
         c.semantic_distance is not None and c.fts_rank is not None for c in chunks[:3]
     )
-    # Check meaningful content-word overlap as an extra lexical sanity check.
-    query_words = {w for w in _normalize(query).split() if len(w) >= 3 and w not in {"the", "and", "for", "how", "much", "does", "what", "are", "you", "can", "tell", "about", "with", "have", "that", "this"}}
+    # Check meaningful content-word overlap (excluding stop words) as a lexical sanity check.
+    query_words = {
+        w for w in _normalize(query).split() if len(w) >= 3 and w not in _STOP_WORDS
+    }
     any_overlap = any(
         bool(query_words & set(_normalize(c.content + " " + (c.section_title or "")).split()))
         for c in chunks[:3]
@@ -322,7 +766,11 @@ def assess_evidence(
             return "sufficient"
         return "insufficient"
 
-    if has_strong_semantic and (has_lexical or has_agreement or any_overlap):
+    if has_strong_semantic and any_overlap:
+        return "sufficient"
+    if has_strong_semantic and not query_words and (has_lexical or has_agreement):
+        return "sufficient"
+    if has_strong_semantic and top.semantic_distance is not None and top.semantic_distance <= 0.38:
         return "sufficient"
     if has_strong_semantic or (has_lexical and any_overlap):
         return "weak"
@@ -378,9 +826,16 @@ def format_knowledge_context(result: RetrievalResult, *, max_chars: int = 3200) 
         "- If a specific item, service, fee, discount, policy, amenity, or condition is not explicitly "
         "mentioned in the excerpts, say you couldn't find that information in the available documents.\n"
         "- If the excerpts conflict, state that the documents contain conflicting details.\n"
+        "- Do NOT adopt a different business or clinic name from the excerpts; if an excerpt names a different business than the configured agent identity, flag the mismatch honestly and do not fabricate business-specific facts.\n"
         "- For live or real-time availability questions, state that live availability is not tracked in these documents.\n"
         "- Do not read bracketed source tags like [S1] aloud."
     )
+    if result.adaptive_selection_reason == "limited_by_context_budget":
+        parts.append(
+            "- Important: Additional related qualifiers or exclusions did not fit in the context window. "
+            "Do NOT present any price or policy above as comprehensive; clearly note that additional "
+            "conditions or exclusions may apply."
+        )
     return "\n".join(parts)
 
 
@@ -471,8 +926,13 @@ async def search_fts_sql(
     cleaned = query.strip()
     if not cleaned:
         return []
-    # Match either english websearch query OR simple OR-joined terms for prices/abbreviations.
-    tokens = [t for t in _normalize(cleaned).split() if len(t) >= 2][:12]
+    # Match either english websearch query OR stop-word-filtered simple OR terms
+    # so words like "what/is/the" never inflate lexical ranking.
+    tokens = [
+        t for t in _normalize(cleaned).split() if len(t) >= 2 and t not in _STOP_WORDS
+    ][:12]
+    if not tokens:
+        tokens = [t for t in _normalize(cleaned).split() if len(t) >= 2][:12]
     if not tokens:
         return []
     or_query = " | ".join(tokens)
@@ -550,6 +1010,9 @@ class HybridRetriever:
         final_k: int = 5,
         rrf_k: int = 60,
         timeout_seconds: float = 3.0,
+        adaptive_context_enabled: bool = False,
+        adaptive_target_k: int = 3,
+        adaptive_max_k: int = 5,
     ) -> None:
         self._db = db_manager
         self._embedder = embedding_client
@@ -557,6 +1020,9 @@ class HybridRetriever:
         self._final_k = final_k
         self._rrf_k = rrf_k
         self._timeout_seconds = timeout_seconds
+        self._adaptive_context_enabled = adaptive_context_enabled
+        self._adaptive_target_k = adaptive_target_k
+        self._adaptive_max_k = adaptive_max_k
 
     async def has_ready_documents(
         self,
@@ -611,12 +1077,19 @@ class HybridRetriever:
         factory = self._db.session_factory()
         query_vec: list[float] | None = precomputed_query_vector
         emb_ms = 0.0
+        pool_acquire_ms = 0.0
+        tx_init_ms = 0.0
+        rls_setup_ms = 0.0
         vec_ms = 0.0
         fts_ms = 0.0
+        tx_cleanup_ms = 0.0
         semantic_available = precomputed_query_vector is not None
         semantic_rows: list[RetrievedChunk] = []
         fts_rows: list[RetrievedChunk] = []
         emb_error_code: str | None = None
+        first_candidates_ms: float = 0.0
+        sufficient_evidence_ms: float = 0.0
+        degraded_mode: str | None = None
 
         async def _run_embed() -> tuple[list[float] | None, float, str | None]:
             if precomputed_query_vector is not None:
@@ -631,12 +1104,17 @@ class HybridRetriever:
                 logger.warning("retrieval_embedding_failed", extra={"error_code": exc.code})
                 return None, round((time.perf_counter() - t0) * 1000.0, 2), exc.code
 
-        async def _run_fts() -> tuple[list[RetrievedChunk], float]:
-            t0 = time.perf_counter()
+        async def _run_fts() -> tuple[list[RetrievedChunk], float, float, float, float, float]:
+            t_acq0 = time.perf_counter()
             async with factory() as session:
+                t_tx0 = time.perf_counter()
+                acq_ms = round((t_tx0 - t_acq0) * 1000.0, 2)
                 async with session.begin():
-                    await set_transaction_identity(session, user_id)
-                    await set_transaction_agent_scope(session, agent_id)
+                    t_rls0 = time.perf_counter()
+                    t_init_ms = round((t_rls0 - t_tx0) * 1000.0, 2)
+                    await set_transaction_identity_and_agent(session, user_id, agent_id)
+                    t_q0 = time.perf_counter()
+                    rls_ms = round((t_q0 - t_rls0) * 1000.0, 2)
                     rows = await search_fts_sql(
                         session,
                         organization_id=organization_id,
@@ -644,14 +1122,22 @@ class HybridRetriever:
                         query=query,
                         limit=self._top_k,
                     )
-            return rows, round((time.perf_counter() - t0) * 1000.0, 2)
+                    q_ms = round((time.perf_counter() - t_q0) * 1000.0, 2)
+                    t_cl0 = time.perf_counter()
+                cl_ms = round((time.perf_counter() - t_cl0) * 1000.0, 2)
+            return rows, acq_ms, t_init_ms, rls_ms, q_ms, cl_ms
 
-        async def _run_vector(vec: list[float]) -> tuple[list[RetrievedChunk], float]:
-            t0 = time.perf_counter()
+        async def _run_vector(vec: list[float]) -> tuple[list[RetrievedChunk], float, float, float, float, float]:
+            t_acq0 = time.perf_counter()
             async with factory() as session:
+                t_tx0 = time.perf_counter()
+                acq_ms = round((t_tx0 - t_acq0) * 1000.0, 2)
                 async with session.begin():
-                    await set_transaction_identity(session, user_id)
-                    await set_transaction_agent_scope(session, agent_id)
+                    t_rls0 = time.perf_counter()
+                    t_init_ms = round((t_rls0 - t_tx0) * 1000.0, 2)
+                    await set_transaction_identity_and_agent(session, user_id, agent_id)
+                    t_q0 = time.perf_counter()
+                    rls_ms = round((t_q0 - t_rls0) * 1000.0, 2)
                     rows = await search_semantic_sql(
                         session,
                         organization_id=organization_id,
@@ -659,36 +1145,84 @@ class HybridRetriever:
                         query_vector=vec,
                         limit=self._top_k,
                     )
-            return rows, round((time.perf_counter() - t0) * 1000.0, 2)
+                    q_ms = round((time.perf_counter() - t_q0) * 1000.0, 2)
+                    t_cl0 = time.perf_counter()
+                cl_ms = round((time.perf_counter() - t_cl0) * 1000.0, 2)
+            return rows, acq_ms, t_init_ms, rls_ms, q_ms, cl_ms
 
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 if mode == "hybrid":
-                    query_vec, emb_ms, emb_error_code = await _run_embed()
-                    semantic_available = query_vec is not None
-                    # Single transaction + single combined identity set_config cuts remote RTT ~3x.
-                    async with factory() as session:
-                        async with session.begin():
-                            await set_transaction_identity_and_agent(session, user_id, agent_id)
-                            if query_vec is not None:
-                                tv = time.perf_counter()
-                                semantic_rows = await search_semantic_sql(
-                                    session,
-                                    organization_id=organization_id,
-                                    agent_id=agent_id,
-                                    query_vector=query_vec,
-                                    limit=self._top_k,
-                                )
-                                vec_ms = round((time.perf_counter() - tv) * 1000.0, 2)
-                            tf = time.perf_counter()
-                            fts_rows = await search_fts_sql(
-                                session,
-                                organization_id=organization_id,
-                                agent_id=agent_id,
-                                query=query,
-                                limit=self._top_k,
-                            )
-                            fts_ms = round((time.perf_counter() - tf) * 1000.0, 2)
+                    # Start Gemini embedding immediately, CONCURRENTLY with DB acquire + TX init +
+                    # RLS setup + FTS execution. Never execute concurrent SQL on one asyncpg conn.
+                    embed_task: asyncio.Task[tuple[list[float] | None, float, str | None]] | None = None
+                    if query_vec is None:
+                        embed_task = asyncio.create_task(_run_embed())
+                    try:
+                        t_acq0 = time.perf_counter()
+                        async with factory() as session:
+                            t_tx0 = time.perf_counter()
+                            pool_acquire_ms = round((t_tx0 - t_acq0) * 1000.0, 2)
+                            async with session.begin():
+                                t_rls0 = time.perf_counter()
+                                tx_init_ms = round((t_rls0 - t_tx0) * 1000.0, 2)
+                                await set_transaction_identity_and_agent(session, user_id, agent_id)
+                                tf = time.perf_counter()
+                                rls_setup_ms = round((tf - t_rls0) * 1000.0, 2)
+                                try:
+                                    fts_rows = await search_fts_sql(
+                                        session,
+                                        organization_id=organization_id,
+                                        agent_id=agent_id,
+                                        query=query,
+                                        limit=self._top_k,
+                                    )
+                                except Exception as exc:
+                                    degraded_mode = "vector_only"
+                                    logger.warning(
+                                        "retrieval_fts_degraded",
+                                        extra={"exception_type": type(exc).__name__},
+                                    )
+                                fts_ms = round((time.perf_counter() - tf) * 1000.0, 2)
+                                if fts_rows and first_candidates_ms == 0.0:
+                                    first_candidates_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+                                # Wait for the concurrent embedding task while holding the single TX
+                                # so we avoid a second pool_acquire/BEGIN/set_config round trip.
+                                if embed_task is not None:
+                                    query_vec, emb_ms, emb_error_code = await embed_task
+                                    embed_task = None
+                                semantic_available = query_vec is not None
+                                if query_vec is not None:
+                                    tv = time.perf_counter()
+                                    try:
+                                        semantic_rows = await search_semantic_sql(
+                                            session,
+                                            organization_id=organization_id,
+                                            agent_id=agent_id,
+                                            query_vector=query_vec,
+                                            limit=self._top_k,
+                                        )
+                                    except Exception as exc:
+                                        semantic_available = False
+                                        degraded_mode = "lexical_only"
+                                        logger.warning(
+                                            "retrieval_vector_degraded",
+                                            extra={"exception_type": type(exc).__name__},
+                                        )
+                                    vec_ms = round((time.perf_counter() - tv) * 1000.0, 2)
+                                    if semantic_rows and first_candidates_ms == 0.0:
+                                        first_candidates_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+                                else:
+                                    degraded_mode = "lexical_only"
+                                t_cl0 = time.perf_counter()
+                            tx_cleanup_ms = round((time.perf_counter() - t_cl0) * 1000.0, 2)
+                    finally:
+                        if embed_task is not None and not embed_task.done():
+                            embed_task.cancel()
+                            try:
+                                await embed_task
+                            except BaseException:
+                                pass
                 elif mode == "semantic":
                     query_vec, emb_ms, emb_error_code = await _run_embed()
                     if query_vec is None:
@@ -699,17 +1233,34 @@ class HybridRetriever:
                             retrieval_total_ms=round((time.perf_counter() - total_start) * 1000.0, 2),
                         )
                     semantic_available = True
-                    semantic_rows, vec_ms = await _run_vector(query_vec)
+                    semantic_rows, pool_acquire_ms, tx_init_ms, rls_setup_ms, vec_ms, tx_cleanup_ms = await _run_vector(query_vec)
                 else:  # mode == "fts"
-                    fts_rows, fts_ms = await _run_fts()
+                    fts_rows, pool_acquire_ms, tx_init_ms, rls_setup_ms, fts_ms, tx_cleanup_ms = await _run_fts()
 
                 fusion_start = time.perf_counter()
-                fused = rrf_fuse(
+                fused_all = rrf_fuse(
                     semantic_rows,
                     fts_rows,
                     k=self._rrf_k,
-                    final_k=self._final_k,
+                    final_k=max(self._final_k, self._adaptive_max_k) if self._adaptive_context_enabled else self._final_k,
                 )
+                fused_count = len(fused_all)
+                adapt_reason = "disabled"
+                adapt_signals: list[str] = []
+                evidence_truncated = False
+                if self._adaptive_context_enabled and fused_all:
+                    fused, _adapt_meta = select_adaptive_context(
+                        fused_all,
+                        query=query,
+                        target_k=self._adaptive_target_k,
+                        max_k=self._adaptive_max_k,
+                    )
+                    adapt_reason = str(_adapt_meta.get("reason") or "default_target")
+                    adapt_signals = list(_adapt_meta.get("signals") or [])
+                    evidence_truncated = bool(_adapt_meta.get("evidence_truncated"))
+                else:
+                    fused = fused_all
+                est_tokens = sum(len(c.content) for c in fused) // 4
                 fusion_ms = round((time.perf_counter() - fusion_start) * 1000.0, 2)
 
                 status = assess_evidence(
@@ -717,17 +1268,34 @@ class HybridRetriever:
                     query=query,
                     semantic_available=semantic_available or mode == "fts",
                 )
+                if evidence_truncated and status == "sufficient":
+                    status = "weak"
+                total_wall_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
+                if status == "sufficient":
+                    sufficient_evidence_ms = total_wall_ms
                 return RetrievalResult(
                     status=status,
                     chunks=fused,
                     error_code=emb_error_code if not semantic_available and mode == "hybrid" else None,
                     query_embedding_ms=emb_ms,
+                    pool_acquire_ms=round(pool_acquire_ms, 2),
+                    tx_init_ms=round(tx_init_ms, 2),
+                    rls_setup_ms=round(rls_setup_ms, 2),
                     vector_search_ms=vec_ms,
                     full_text_search_ms=fts_ms,
+                    tx_cleanup_ms=round(tx_cleanup_ms, 2),
                     fusion_ms=fusion_ms,
-                    retrieval_total_ms=round((time.perf_counter() - total_start) * 1000.0, 2),
+                    retrieval_total_ms=total_wall_ms,
+                    retrieval_first_candidates_ms=first_candidates_ms or total_wall_ms,
+                    retrieval_sufficient_evidence_ms=sufficient_evidence_ms,
+                    degraded_mode=degraded_mode,
                     semantic_candidates=len(semantic_rows),
                     fts_candidates=len(fts_rows),
+                    fused_candidate_count=fused_count,
+                    selected_context_count=len(fused),
+                    estimated_context_tokens=est_tokens,
+                    adaptive_selection_reason=adapt_reason,
+                    adaptive_signals=adapt_signals,
                 )
         except TimeoutError:
             logger.warning("retrieval_timeout")

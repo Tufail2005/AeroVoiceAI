@@ -333,6 +333,7 @@ def test_missing_duplicate_delayed_and_cancelled_playback_acks() -> None:
     # Turn 3 normal completion -> duplicate ack ignored.
     g3 = metrics.start_generation()
     metrics.mark_tts_first_audio(g3.generation_id, num_bytes=480)
+    metrics.record_audio_send_succeeded(g3.generation_id, 480)
     metrics.mark_server_tx_completed(g3.generation_id)
     assert metrics.acknowledge_browser_playback_completed(g3.generation_id) is True
     assert metrics.acknowledge_browser_playback_completed(g3.generation_id) is False

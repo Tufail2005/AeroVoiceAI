@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from app.config import get_settings
 from app.db.base import Base
 from app.db import models  # noqa: F401 - register ORM metadata
+from app.db.migration_guard import is_test_migration_mode, resolve_test_mode_migration_url
 from app.db.session import normalize_asyncpg_url
 
 config = context.config
@@ -24,6 +25,9 @@ _OWNED_TABLES = frozenset({"organizations", "agents"})
 
 
 def _get_migration_url() -> tuple[str, dict[str, object]]:
+    if is_test_migration_mode():
+        # In isolated test mode, fail closed strictly from explicit env vars and never load .env.
+        return normalize_asyncpg_url(resolve_test_mode_migration_url())
     raw = os.getenv("MIGRATION_DATABASE_URL", "").strip()
     if not raw:
         settings = get_settings()

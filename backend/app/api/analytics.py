@@ -129,6 +129,7 @@ async def get_analytics_overview(
                         JOIN voice_sessions vs ON vs.id = vg.session_id
                         JOIN organizations o ON o.id = vs.organization_id
                         WHERE o.owner_id = :uid
+                          AND vg.completion_status = 'completed'
                           AND vs.started_at >= :start_dt
                           AND vs.started_at <= :end_dt
                           {agent_sql}
@@ -254,6 +255,7 @@ async def get_analytics_latency(
                         JOIN voice_sessions vs ON vs.id = vg.session_id
                         JOIN organizations o ON o.id = vs.organization_id
                         WHERE o.owner_id = :uid
+                          AND vg.completion_status = 'completed'
                           AND vs.started_at >= :start_dt
                           AND vs.started_at <= :end_dt
                           {agent_sql}

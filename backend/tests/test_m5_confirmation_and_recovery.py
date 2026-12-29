@@ -9,6 +9,7 @@
 
 import asyncio
 import math
+import os
 import secrets
 import time
 import uuid
@@ -17,9 +18,9 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.db.models import (
     Agent,
     AgentTool,
@@ -308,18 +309,24 @@ async def _delete_temp_auth_user(supabase_url: str, secret_key: str, user_id: uu
         pass
 
 
+@pytest.mark.postgres
 @pytest.mark.asyncio
 async def test_m5_postgres_interruption_recovery_and_concurrency():
-    settings = get_settings()
-    if not settings.is_database_configured or not settings.is_storage_configured:
-        pytest.skip("Supabase DB/Auth admin not configured")
+    test_pg_url = os.getenv("TEST_POSTGRES_URL", "").strip()
+    if not test_pg_url:
+        pytest.skip(
+            "TEST_POSTGRES_URL not set (run against a disposable local PostgreSQL container)."
+        )
 
-    supabase_url = settings.supabase_url  # type: ignore[assignment]
-    secret_key = settings.supabase_secret_key.get_secret_value()  # type: ignore[union-attr]
+    settings = Settings(
+        _env_file=None,
+        app_env="test",
+        database_url=test_pg_url,
+    )
     db = DatabaseManager(settings)
     factory = db.session_factory()
 
-    user_a = await _create_temp_auth_user(supabase_url, secret_key, "rec")
+    user_a = uuid.uuid4()
     org_a = uuid.uuid4()
     agent_a = uuid.uuid4()
 
@@ -336,6 +343,29 @@ async def test_m5_postgres_interruption_recovery_and_concurrency():
                         )
                     ).scalar_one()
                 )
+
+    async def _count_all_appointments_for_agent() -> int:
+        async with factory() as s:
+            async with s.begin():
+                await set_transaction_identity_and_agent(s, user_a, agent_a)
+                return int(
+                    (
+                        await s.execute(
+                            select(func.count(Appointment.id)).where(
+                                Appointment.agent_id == agent_a
+                            )
+                        )
+                    ).scalar_one()
+                )
+
+    def _verify_confirmation(c, *, gen_id: int = 1) -> None:
+        c.mark_summary_queued(gen_id)
+        c.mark_summary_tx_completed(gen_id)
+        assert c.mark_summary_playback_verified(
+            generation_id=gen_id,
+            session_id=c.session_id,
+            now=time.monotonic(),
+        )
 
     async def _make_slot(offset_hours: int) -> OfferedSlot:
         start = (datetime.now(tz=UTC) + timedelta(days=2, hours=offset_hours)).replace(
@@ -405,35 +435,39 @@ async def test_m5_postgres_interruption_recovery_and_concurrency():
                         )
                     )
 
-        # Case A: Interruption before confirmation -> 0 appointments
-        slot_a = await _make_slot(1)
-        mem_a = SessionToolMemory("sa", str(user_a), str(org_a), str(agent_a))
-        c_a = mem_a.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_a, service_name="General consultation", customer_name="Alex A"
+        # Case 1 (A): Interruption before booking authorization -> 0 rows
+        slot_1 = await _make_slot(1)
+        mem_1 = SessionToolMemory("s1", str(user_a), str(org_a), str(agent_a))
+        c_1 = mem_1.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_1, service_name="General consultation", customer_name="Alex 1"
         )
-        c_a.summary_delivered = True
-        mem_a.invalidate_pending("declined")
-        assert mem_a.active_confirmation() is None
-        assert await _count_appointments_for_slot(uuid.UUID(slot_a.slot_id)) == 0
+        c_1.summary_delivered = True
+        mem_1.invalidate_pending("declined")
+        assert mem_1.active_confirmation() is None
+        assert await _count_appointments_for_slot(uuid.UUID(slot_1.slot_id)) == 0
 
-        # Case B: Interruption after confirmation before execution (via tool_executor cancellation)
-        slot_b = await _make_slot(2)
-        mem_b = SessionToolMemory("sb", str(user_a), str(org_a), str(agent_a))
-        c_b = mem_b.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_b, service_name="General consultation", customer_name="Alex B"
+        # Case 2 (B): Interruption after authorization but before database write -> 0 rows
+        slot_2 = await _make_slot(2)
+        mem_2 = SessionToolMemory("s2", str(user_a), str(org_a), str(agent_a))
+        c_2 = mem_2.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_2, service_name="General consultation", customer_name="Alex 2"
         )
-        c_b.summary_delivered = True
-        mem_b.invalidate_pending("declined")
-        ex_b = ToolExecutor(
+        c_2.summary_delivered = True
+        mem_2.invalidate_pending("declined")
+        ex_2 = ToolExecutor(
             db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
-            enabled_tools={"book_appointment"}, memory=mem_b, metrics=SessionMetrics("sb"),
+            enabled_tools={"book_appointment"}, memory=mem_2, metrics=SessionMetrics("s2"),
         )
-        rb = await ex_b.execute_confirmed_booking(turn_id=2, generation_id=2)
-        assert rb["status"] == "no_pending_confirmation"
-        assert await _count_appointments_for_slot(uuid.UUID(slot_b.slot_id)) == 0
+        r2 = await ex_2.execute_confirmed_booking(turn_id=2, generation_id=2)
+        assert r2["status"] == "no_pending_confirmation"
+        assert ex_2.active_booking_count == 0
+        assert await _count_appointments_for_slot(uuid.UUID(slot_2.slot_id)) == 0
 
-        # Case C: Interruption (asyncio.CancelledError) while waiting for DB row lock
-        slot_c = await _make_slot(3)
+        # Case 3 (C): Interruption while waiting for a row lock.
+        # M7.3.1 contract: the frame-processor waiter receives CancelledError immediately
+        # so Pipecat's interruption completes promptly, while the session-owned booking task
+        # remains alive, acquires the lock once released, and commits the authorized booking once.
+        slot_3 = await _make_slot(3)
         lock_held = asyncio.Event()
         release_lock = asyncio.Event()
 
@@ -443,108 +477,153 @@ async def test_m5_postgres_interruption_recovery_and_concurrency():
                     await set_transaction_identity_and_agent(s, user_a, agent_a)
                     await s.execute(
                         select(AppointmentSlot)
-                        .where(AppointmentSlot.id == uuid.UUID(slot_c.slot_id))
+                        .where(AppointmentSlot.id == uuid.UUID(slot_3.slot_id))
                         .with_for_update()
                     )
                     lock_held.set()
                     await release_lock.wait()
 
         holder_task = asyncio.create_task(_hold_row_lock())
-        await asyncio.wait_for(lock_held.wait(), timeout=10.0)
-        mem_c = SessionToolMemory("sc", str(user_a), str(org_a), str(agent_a))
-        c_c = mem_c.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_c, service_name="General consultation", customer_name="Alex C"
-        )
-        c_c.summary_delivered = True
-        ex_c = ToolExecutor(
-            db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
-            enabled_tools={"book_appointment"}, memory=mem_c, metrics=SessionMetrics("sc"),
-        )
-        book_task = asyncio.create_task(ex_c.execute_confirmed_booking(turn_id=2, generation_id=2))
-        await asyncio.sleep(0.3)
-        book_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await book_task
-        release_lock.set()
-        await holder_task
-        assert c_c.state == "outcome_unknown"
-        assert await _count_appointments_for_slot(uuid.UUID(slot_c.slot_id)) == 0
+        try:
+            await asyncio.wait_for(lock_held.wait(), timeout=10.0)
+            mem_3 = SessionToolMemory("s3", str(user_a), str(org_a), str(agent_a))
+            c_3 = mem_3.create_pending_confirmation(
+                originating_turn_id=1, slot=slot_3, service_name="General consultation", customer_name="Alex 3"
+            )
+            _verify_confirmation(c_3)
+            ex_3 = ToolExecutor(
+                db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
+                enabled_tools={"book_appointment"}, memory=mem_3, metrics=SessionMetrics("s3"),
+            )
+            book_task = asyncio.create_task(ex_3.execute_confirmed_booking(turn_id=2, generation_id=2))
+            await asyncio.sleep(0.3)
+            book_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await book_task
+            # While lock is still held, detached task is still strongly referenced and in flight.
+            assert ex_3.active_booking_count == 1
+        finally:
+            release_lock.set()
+            await holder_task
+        await ex_3.wait_for_pending_bookings(timeout_seconds=10.0)
+        assert ex_3.active_booking_count == 0
+        assert c_3.state == "completed"
+        assert c_3.booking_reference
+        assert await _count_appointments_for_slot(uuid.UUID(slot_3.slot_id)) == 1
 
-        # Case D/E: Connection/error immediately before commit -> 0 rows, state=outcome_unknown
-        slot_e = await _make_slot(4)
-        mem_e = SessionToolMemory("se", str(user_a), str(org_a), str(agent_a))
-        c_e = mem_e.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_e, service_name="General consultation", customer_name="Alex E"
+        # Case 4 (D): Interruption / error during database execution -> 0 rows, outcome_unknown
+        slot_4 = await _make_slot(4)
+        mem_4 = SessionToolMemory("s4", str(user_a), str(org_a), str(agent_a))
+        c_4 = mem_4.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_4, service_name="General consultation", customer_name="Alex 4"
         )
-        c_e.summary_delivered = True
-        ex_e = ToolExecutor(
+        _verify_confirmation(c_4)
+        ex_4 = ToolExecutor(
             db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
-            enabled_tools={"book_appointment"}, memory=mem_e, metrics=SessionMetrics("se"),
+            enabled_tools={"book_appointment"}, memory=mem_4, metrics=SessionMetrics("s4"),
+        )
+        with patch(
+            "app.tools.execution.book_appointment_transactional",
+            side_effect=RuntimeError("simulated DB execution failure"),
+        ):
+            r4 = await ex_4.execute_confirmed_booking(turn_id=2, generation_id=2)
+        assert r4["status"] == "outcome_unknown"
+        assert c_4.state == "outcome_unknown"
+        assert ex_4.active_booking_count == 0
+        assert await _count_appointments_for_slot(uuid.UUID(slot_4.slot_id)) == 0
+
+        # Case 5 (E): Interruption / connection drop near COMMIT -> 0 rows, outcome_unknown
+        slot_5 = await _make_slot(5)
+        mem_5 = SessionToolMemory("s5", str(user_a), str(org_a), str(agent_a))
+        c_5 = mem_5.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_5, service_name="General consultation", customer_name="Alex 5"
+        )
+        _verify_confirmation(c_5)
+        ex_5 = ToolExecutor(
+            db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
+            enabled_tools={"book_appointment"}, memory=mem_5, metrics=SessionMetrics("s5"),
         )
         with patch(
             "app.tools.execution.book_appointment_transactional",
             side_effect=ConnectionResetError("simulated drop before commit"),
         ):
-            re_res = await ex_e.execute_confirmed_booking(turn_id=2, generation_id=2)
-        assert re_res["status"] == "outcome_unknown"
-        assert c_e.state == "outcome_unknown"
-        assert await _count_appointments_for_slot(uuid.UUID(slot_e.slot_id)) == 0
+            r5 = await ex_5.execute_confirmed_booking(turn_id=2, generation_id=2)
+        assert r5["status"] == "outcome_unknown"
+        assert c_5.state == "outcome_unknown"
+        assert ex_5.active_booking_count == 0
+        assert await _count_appointments_for_slot(uuid.UUID(slot_5.slot_id)) == 0
 
-        # Case F: Connection loss immediately AFTER commit -> durable idempotency resolves booked!
-        slot_f = await _make_slot(5)
-        mem_f = SessionToolMemory("sf", str(user_a), str(org_a), str(agent_a))
-        c_f = mem_f.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_f, service_name="General consultation", customer_name="Alex F"
+        # Case 6 (F): Successful COMMIT with lost application response -> reconciled as booked
+        slot_6 = await _make_slot(6)
+        mem_6 = SessionToolMemory("s6", str(user_a), str(org_a), str(agent_a))
+        c_6 = mem_6.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_6, service_name="General consultation", customer_name="Alex 6"
         )
-        c_f.summary_delivered = True
-        ex_f = ToolExecutor(
+        _verify_confirmation(c_6)
+        ex_6 = ToolExecutor(
             db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
-            enabled_tools={"book_appointment"}, memory=mem_f, metrics=SessionMetrics("sf"),
+            enabled_tools={"book_appointment"}, memory=mem_6, metrics=SessionMetrics("s6"),
         )
 
         async def _commit_then_drop(s, **kwargs):
-            out = await book_appointment_transactional(s, **kwargs)
+            await book_appointment_transactional(s, **kwargs)
             await s.commit()
             raise ConnectionResetError("simulated drop after commit")
 
         with patch("app.tools.execution.book_appointment_transactional", side_effect=_commit_then_drop):
-            rf_res = await ex_f.execute_confirmed_booking(turn_id=2, generation_id=2)
-        assert rf_res["status"] == "booked"
-        assert rf_res["reused_idempotent"] is True
-        assert rf_res["booking_reference"]
-        assert c_f.state == "completed"
-        assert await _count_appointments_for_slot(uuid.UUID(slot_f.slot_id)) == 1
+            r6 = await ex_6.execute_confirmed_booking(turn_id=2, generation_id=2)
+        assert r6["status"] == "booked"
+        assert r6["reused_idempotent"] is True
+        assert r6["booking_reference"]
+        assert c_6.state == "completed"
+        assert ex_6.active_booking_count == 0
+        assert await _count_appointments_for_slot(uuid.UUID(slot_6.slot_id)) == 1
 
-        # Case G & H: TTS failure / browser disconnect after commit preserves booking
-        mem_f.clear()
-        assert mem_f.pending_booking is None
-        assert await _count_appointments_for_slot(uuid.UUID(slot_f.slot_id)) == 1
-
-        # Case 14: Repeated confirmation after successful booking reuses same reference, still 1 row
-        async with factory() as s:
-            async with s.begin():
-                replay = await book_appointment_transactional(
-                    s, user_id=user_a, organization_id=org_a, agent_id=agent_a, confirmation=c_f
-                )
-        assert replay["status"] == "booked"
-        assert replay["reused_idempotent"] is True
-        assert replay["booking_reference"] == rf_res["booking_reference"]
-        assert await _count_appointments_for_slot(uuid.UUID(slot_f.slot_id)) == 1
-
-        # Concurrent same-idempotency-key requests -> exactly 1 row, both succeed with same ref
-        slot_idem = await _make_slot(6)
-        mem_i1 = SessionToolMemory("si1", str(user_a), str(org_a), str(agent_a))
-        c_i1 = mem_i1.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_idem, service_name="General consultation", customer_name="Same Key"
+        # Case 7: WebSocket disconnect during execution drains session-owned booking cleanly
+        slot_7 = await _make_slot(7)
+        mem_7 = SessionToolMemory("s7", str(user_a), str(org_a), str(agent_a))
+        c_7 = mem_7.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_7, service_name="General consultation", customer_name="Alex 7"
         )
-        c_i2 = mem_i1.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_idem, service_name="General consultation", customer_name="Same Key"
+        _verify_confirmation(c_7)
+        ex_7 = ToolExecutor(
+            db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
+            enabled_tools={"book_appointment"}, memory=mem_7, metrics=SessionMetrics("s7"),
         )
-        c_i2.idempotency_key = c_i1.idempotency_key
-        c_i2.request_fingerprint = c_i1.request_fingerprint
+        started_7 = asyncio.Event()
+        proceed_7 = asyncio.Event()
+
+        async def _slow_tx(s, **kwargs):
+            started_7.set()
+            await proceed_7.wait()
+            return await book_appointment_transactional(s, **kwargs)
+
+        with patch("app.tools.execution.book_appointment_transactional", side_effect=_slow_tx):
+            waiter_7 = asyncio.create_task(ex_7.execute_confirmed_booking(turn_id=2, generation_id=2))
+            await asyncio.wait_for(started_7.wait(), timeout=5.0)
+            # Simulate WS disconnect cancelling the waiter.
+            waiter_7.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter_7
+            assert ex_7.active_booking_count == 1
+            proceed_7.set()
+            await ex_7.wait_for_pending_bookings(timeout_seconds=5.0)
+        assert ex_7.active_booking_count == 0
+        assert c_7.state == "completed"
+        assert await _count_appointments_for_slot(uuid.UUID(slot_7.slot_id)) == 1
+
+        # Case 8: Two simultaneous confirmation attempts on same slot -> exactly 1 row
+        slot_8 = await _make_slot(8)
+        mem_8 = SessionToolMemory("s8", str(user_a), str(org_a), str(agent_a))
+        c_8a = mem_8.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_8, service_name="General consultation", customer_name="Race User"
+        )
+        c_8b = mem_8.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_8, service_name="General consultation", customer_name="Race User"
+        )
         b2 = asyncio.Barrier(2)
 
-        async def _run_idem(cfm):
+        async def _race_confirm(cfm):
             async with factory() as s:
                 async with s.begin():
                     await asyncio.wait_for(b2.wait(), timeout=10.0)
@@ -552,25 +631,105 @@ async def test_m5_postgres_interruption_recovery_and_concurrency():
                         s, user_id=user_a, organization_id=org_a, agent_id=agent_a, confirmation=cfm
                     )
 
-        ri1, ri2 = await asyncio.gather(_run_idem(c_i1), _run_idem(c_i2))
-        assert {ri1["status"], ri2["status"]} <= {"booked", "slot_conflict"}
-        assert await _count_appointments_for_slot(uuid.UUID(slot_idem.slot_id)) == 1
+        r8a, r8b = await asyncio.gather(_race_confirm(c_8a), _race_confirm(c_8b))
+        assert {r8a["status"], r8b["status"]} <= {"booked", "slot_conflict"}
+        assert "booked" in {r8a["status"], r8b["status"]}
+        assert await _count_appointments_for_slot(uuid.UUID(slot_8.slot_id)) == 1
 
-        # Same idempotency key with changed payload -> rejected!
-        c_bad = mem_i1.create_pending_confirmation(
-            originating_turn_id=1, slot=slot_idem, service_name="General consultation", customer_name="Different Person"
-        )
-        c_bad.idempotency_key = c_i1.idempotency_key
+        # Case 9: Repeated confirmation after response loss reuses same reference; changed payload rejected
         async with factory() as s:
             async with s.begin():
-                r_mismatch = await book_appointment_transactional(
+                r9 = await book_appointment_transactional(
+                    s, user_id=user_a, organization_id=org_a, agent_id=agent_a, confirmation=c_6
+                )
+        assert r9["status"] == "booked"
+        assert r9["reused_idempotent"] is True
+        assert r9["booking_reference"] == r6["booking_reference"]
+        assert await _count_appointments_for_slot(uuid.UUID(slot_6.slot_id)) == 1
+
+        c_bad = mem_6.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_6, service_name="General consultation", customer_name="Different Person"
+        )
+        c_bad.idempotency_key = c_6.idempotency_key
+        async with factory() as s:
+            async with s.begin():
+                r9_bad = await book_appointment_transactional(
                     s, user_id=user_a, organization_id=org_a, agent_id=agent_a, confirmation=c_bad
                 )
-        assert r_mismatch["status"] == "idempotency_conflict"
-        assert await _count_appointments_for_slot(uuid.UUID(slot_idem.slot_id)) == 1
+        assert r9_bad["status"] == "idempotency_conflict"
+        assert await _count_appointments_for_slot(uuid.UUID(slot_6.slot_id)) == 1
 
-        # Case 19: Tool disabled during pending confirmation -> rejected, 0 rows
-        slot_dis = await _make_slot(7)
+        # Case 10: Unknown outcome blocks blind retry in the same session
+        r10 = await ex_4.execute_confirmed_booking(turn_id=3, generation_id=3)
+        assert r10["status"] in ("no_pending_confirmation", "confirmation_not_delivered")
+        assert c_4.state == "outcome_unknown"
+        assert await _count_appointments_for_slot(uuid.UUID(slot_4.slot_id)) == 0
+
+        # Case 11: Session cleanup with active booking has a bounded deadline and retains strong ref
+        slot_11 = await _make_slot(9)
+        mem_11 = SessionToolMemory("s11", str(user_a), str(org_a), str(agent_a))
+        c_11 = mem_11.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_11, service_name="General consultation", customer_name="Alex 11"
+        )
+        _verify_confirmation(c_11)
+        ex_11 = ToolExecutor(
+            db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
+            enabled_tools={"book_appointment"}, memory=mem_11, metrics=SessionMetrics("s11"),
+        )
+        started_11 = asyncio.Event()
+        release_11 = asyncio.Event()
+
+        async def _hung_tx(s, **kwargs):
+            started_11.set()
+            await release_11.wait()
+            return await book_appointment_transactional(s, **kwargs)
+
+        with patch("app.tools.execution.book_appointment_transactional", side_effect=_hung_tx):
+            w11 = asyncio.create_task(ex_11.execute_confirmed_booking(turn_id=2, generation_id=2))
+            await asyncio.wait_for(started_11.wait(), timeout=5.0)
+            w11.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await w11
+            t0 = time.monotonic()
+            await ex_11.wait_for_pending_bookings(timeout_seconds=0.25)
+            elapsed = time.monotonic() - t0
+            assert elapsed < 1.0, f"Cleanup timeout was not bounded: {elapsed:.2f}s"
+            # Strong reference retained while task is still running.
+            assert ex_11.active_booking_count == 1
+            release_11.set()
+            await ex_11.wait_for_pending_bookings(timeout_seconds=5.0)
+        assert ex_11.active_booking_count == 0
+        assert await _count_appointments_for_slot(uuid.UUID(slot_11.slot_id)) == 1
+
+        # Case 12: Database failure during reconciliation fails closed to outcome_unknown
+        slot_12 = await _make_slot(10)
+        mem_12 = SessionToolMemory("s12", str(user_a), str(org_a), str(agent_a))
+        c_12 = mem_12.create_pending_confirmation(
+            originating_turn_id=1, slot=slot_12, service_name="General consultation", customer_name="Alex 12"
+        )
+        _verify_confirmation(c_12)
+        ex_12 = ToolExecutor(
+            db=db, user_id=user_a, organization_id=org_a, agent_id=agent_a,
+            enabled_tools={"book_appointment"}, memory=mem_12, metrics=SessionMetrics("s12"),
+        )
+        with (
+            patch(
+                "app.tools.execution.book_appointment_transactional",
+                side_effect=ConnectionResetError("drop before commit"),
+            ),
+            patch(
+                "app.tools.execution.lookup_booking_by_idempotency_key",
+                side_effect=RuntimeError("reconciliation DB unreachable"),
+            ),
+        ):
+            r12 = await ex_12.execute_confirmed_booking(turn_id=2, generation_id=2)
+        assert r12["status"] == "outcome_unknown"
+        assert c_12.state == "outcome_unknown"
+        assert ex_12.active_booking_count == 0
+        assert await _count_appointments_for_slot(uuid.UUID(slot_12.slot_id)) == 0
+
+        # Original Case 19: Tool disabled during pending confirmation -> rejected, 0 rows
+        slot_dis = await _make_slot(11)
         mem_dis = SessionToolMemory("sdis", str(user_a), str(org_a), str(agent_a))
         c_dis = mem_dis.create_pending_confirmation(
             originating_turn_id=1, slot=slot_dis, service_name="General consultation", customer_name="Alex D"
@@ -596,7 +755,7 @@ async def test_m5_postgres_interruption_recovery_and_concurrency():
         assert r_dis["status"] == "authorization_failed"
         assert await _count_appointments_for_slot(uuid.UUID(slot_dis.slot_id)) == 0
 
-        # Re-enable tool, then Case 20: Agent deactivated during pending confirmation -> rejected, 0 rows
+        # Original Case 20: Agent deactivated during pending confirmation -> rejected, 0 rows
         async with factory() as s:
             async with s.begin():
                 await set_transaction_identity_and_agent(s, user_a, agent_a)
@@ -623,6 +782,21 @@ async def test_m5_postgres_interruption_recovery_and_concurrency():
         assert r_deact["summary"] == "Agent inactive"
         assert await _count_appointments_for_slot(uuid.UUID(slot_dis.slot_id)) == 0
 
+        # Authoritative totals: exactly 5 confirmed appointments (Cases 3, 6, 7, 8, 11).
+        assert await _count_all_appointments_for_agent() == 5
+
+        # Verify no lingering row locks held by our test sessions in pg_locks.
+        async with factory() as s:
+            locks = (
+                await s.execute(
+                    text(
+                        "SELECT count(*) FROM pg_locks "
+                        "WHERE locktype = 'tuple' AND granted = false"
+                    )
+                )
+            ).scalar_one()
+            assert int(locks) == 0
+
     finally:
         try:
             async with factory() as s:
@@ -631,5 +805,4 @@ async def test_m5_postgres_interruption_recovery_and_concurrency():
                     await s.execute(delete(Organization).where(Organization.id == org_a))
         except Exception:
             pass
-        await _delete_temp_auth_user(supabase_url, secret_key, user_a)
         await db.dispose()

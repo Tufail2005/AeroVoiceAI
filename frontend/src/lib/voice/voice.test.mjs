@@ -545,6 +545,10 @@ test("PCMPlaybackManager sends playback_completed ack once after last node ends 
   assert.ok(res.scheduledDurationSecondsBeforeClear > 0);
   manager.markGenerationEndReceived(2);
   assert.deepEqual(acks, [1]);
+
+  // Generation 3 with ZERO audio chunks -> MUST NEVER emit playback_completed ack (M7.4.3.4).
+  manager.markGenerationEndReceived(3);
+  assert.deepEqual(acks, [1]);
 });
 
 function createFakeTimers() {
@@ -1004,7 +1008,91 @@ test("applyToolExecutionEvent enforces session scope, generation scope, deduplic
     text: "Your appointment is confirmed, reference ",
     is_final: false,
   });
-  transcripts = markTranscriptInterrupted(transcripts, "s-m5", 4);
-  assert.equal(transcripts[0].isInterrupted, true);
+  const transcripts_end = markTranscriptInterrupted(transcripts, "s-m5", 4);
+  assert.equal(transcripts_end[0].isInterrupted, true);
   assert.equal(state[4][0].booking_reference, "AV-9X2K4P");
+});
+
+test("provider_status parsing and stale-generation filtering", async () => {
+  const { parseServerEvent, applyProviderStatusEvent } = await import("./protocol.ts");
+
+  const active = parseServerEvent(
+    JSON.stringify({
+      type: "provider_status",
+      session_id: "s-1",
+      turn_id: 2,
+      generation_id: 3,
+      provider: "gemini",
+      model: "gemini-3.1-flash-lite",
+      status: "fallback",
+      fallback_active: true,
+      reason: "provider_rate_limited",
+    }),
+  );
+  assert.equal(active?.type, "provider_status");
+  assert.equal(active?.model, "gemini-3.1-flash-lite");
+  assert.equal(active?.fallback_active, true);
+
+  // Reject wrong session
+  assert.equal(applyProviderStatusEvent(null, active, "s-other"), null);
+
+  // Accept current session
+  let current = applyProviderStatusEvent(null, active, "s-1");
+  assert.equal(current?.generation_id, 3);
+
+  // Reject stale generation
+  const stale = { ...active, generation_id: 2, model: "old-model" };
+  current = applyProviderStatusEvent(current, stale, "s-1");
+  assert.equal(current?.model, "gemini-3.1-flash-lite");
+
+  // Accept newer unavailable status
+  const unavailable = {
+    ...active,
+    generation_id: 4,
+    provider: "none",
+    model: "none",
+    status: "unavailable",
+    recoverable: true,
+  };
+  current = applyProviderStatusEvent(current, unavailable, "s-1");
+  assert.equal(current?.status, "unavailable");
+  assert.equal(current?.recoverable, true);
+});
+
+test("superseded unsent interim assistant message is removed and never stays live", async () => {
+  const { applyTranscriptEvent, markTranscriptInterrupted } = await import("./protocol.ts");
+
+  let entries = applyTranscriptEvent([], {
+    type: "transcript",
+    session_id: "7a0d469dd00a4e91a0191a0d1d92bcdc",
+    turn_id: 16,
+    generation_id: 23,
+    role: "assistant",
+    text: "Let me prepare that",
+    is_final: false,
+  });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].isFinal, false);
+
+  entries = markTranscriptInterrupted(
+    entries,
+    "7a0d469dd00a4e91a0191a0d1d92bcdc",
+    23,
+    "superseded",
+  );
+  assert.equal(entries.length, 0);
+
+  // Subsequent substantive tool response (gen 24) remains finalized and visible.
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: "7a0d469dd00a4e91a0191a0d1d92bcdc",
+    turn_id: 16,
+    generation_id: 24,
+    role: "assistant",
+    text: "What is your friend's full name?",
+    is_final: true,
+  });
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].generationId, 24);
+  assert.equal(entries[0].isFinal, true);
 });

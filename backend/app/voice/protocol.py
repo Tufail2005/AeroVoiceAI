@@ -29,6 +29,8 @@ ALLOWED_SERVER_EVENTS = frozenset(
         "tool_failed",
         "confirmation_required",
         "confirmation_resolved",
+        "provider_status",
+        "session_duration_warning",
         "error",
         "session_end",
     }

@@ -14,9 +14,9 @@ Do not mark any feature or milestone complete until it has been run and verified
 
 - **Frontend (`frontend/`):** Next.js 16, React 19, TypeScript, Tailwind CSS 4. Deployed on Vercel. Communicates with the backend over HTTPS/WSS. Reuse compatible browser audio/UI logic; avoid adding server-side voice orchestration to Next.js.
 - **Backend (`backend/`):** Python 3.12, `uv`, FastAPI, single Uvicorn worker, open-source Pipecat (`==1.19.0`). Deployed on Render Free.
-  - STT: Deepgram Nova-3 (`language=en`).
-  - LLM: Groq `openai/gpt-oss-20b` (streaming, tool calling, `reasoning_effort="low"` for voice latency).
-  - TTS: Deepgram Aura (`aura-asteria-en`) for English-only initial release. (Hindi, Hinglish, and dynamic language routing are deferred.)
+  - STT: Native Pipecat `DeepgramSTTService` (`nova-3`, `language=en-IN` configured via `.env`/`render.yaml`, `STT_PRIMARY_PROVIDER=deepgram`, `STT_FALLBACK_ENABLED=false`, bypassing `ResilientSTTService`/`GeminiLiveSTTService`). Optional Gemini Live STT remains disabled in `backend/app/voice/stt_provider.py`.
+  - LLM: Configurable failover chain (`ResilientLLMService` via OpenAI-compatible APIs, `max_retries=0`) — default `gemini` `gemini-3.5-flash-lite` (`reasoning_effort="minimal"`) → `gemini` `gemini-3.1-flash-lite` (`reasoning_effort="minimal"`) → `groq` `openai/gpt-oss-20b` (`reasoning_effort="low"`) → deterministic spoken apology. Groq-only compatibility is preserved when `LLM_PRIMARY_PROVIDER` is unset.
+  - TTS: Deepgram Aura-2 (`aura-2-vesta-en`, optional `DEEPGRAM_TTS_SPEED=1.0`; legacy `aura-asteria-en` supported) for English-only initial release. (Hindi, Hinglish, and dynamic language routing are deferred.)
   - Database, Auth, Storage: Supabase PostgreSQL + `pgvector`, Supabase Auth, Supabase Storage.
   - Embeddings: `gemini-embedding-2` (768 dimensions).
   - Document parsing: `pdfplumber` + `gemini-3.5-flash-lite` for complex/pricing tables.

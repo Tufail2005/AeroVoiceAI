@@ -247,6 +247,13 @@ async def _cleanup_bundle(
         )
     finally:
         # Release conversation history, tool memory, and cancel any pending TurnSense timer immediately.
+        te = getattr(bundle, "tool_executor", None)
+        wait_fn = getattr(te, "wait_for_pending_bookings", None)
+        if callable(wait_fn):
+            try:
+                await wait_fn(timeout_seconds=timeout_seconds)
+            except Exception:
+                pass
         tm = getattr(bundle, "tool_memory", None)
         if tm is not None:
             try:
@@ -759,7 +766,11 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     telemetry.start()
             except ValueError:
                 telemetry = None
-            metrics = SessionMetrics(session_id=session_id, telemetry=telemetry)
+            metrics = SessionMetrics(
+                session_id=session_id,
+                telemetry=telemetry,
+                diagnostic_logs=settings.enable_diagnostic_logs,
+            )
             metrics.log_event(
                 "session_initialization_started",
                 organization_id=agent_config.organization_id,
@@ -817,6 +828,31 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     background_tasks.add(t)
                     t.add_done_callback(background_tasks.discard)
 
+            async def _wait_goodbye_and_end(goodbye_gen_id: int) -> None:
+                nonlocal end_reason, end_requested
+                # Bounded wait for generation-scoped goodbye playback completion.
+                deadline = time.perf_counter() + 4.0
+                while time.perf_counter() < deadline:
+                    if end_requested:
+                        return
+                    rec = metrics.get_generation(goodbye_gen_id)
+                    if rec is None or rec.state in ("completed", "cancelled", "interrupted", "failed"):
+                        break
+                    await asyncio.sleep(0.05)
+                if end_requested:
+                    return
+                end_requested = True
+                end_reason = "user_requested_end"
+                if bundle is not None:
+                    await bundle.task.cancel()
+
+            def _on_termination_requested(goodbye_gen_id: int) -> None:
+                if end_requested:
+                    return
+                t = asyncio.create_task(_wait_goodbye_and_end(goodbye_gen_id))
+                background_tasks.add(t)
+                t.add_done_callback(background_tasks.discard)
+
             try:
                 pipeline_kwargs: dict[str, Any] = {
                     "websocket": websocket,
@@ -827,6 +863,8 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     "on_serializer_error": _on_serializer_error,
                     "on_end_session": _on_end_session,
                 }
+                if pipeline_factory is _build_default_pipeline:
+                    pipeline_kwargs["on_termination_requested"] = _on_termination_requested
                 if pipeline_factory is _build_default_pipeline:
                     pipeline_kwargs["idle_tracker"] = idle_tracker
                 retriever = getattr(websocket.app.state, "retriever", None)
@@ -917,6 +955,8 @@ async def voice_websocket(websocket: WebSocket) -> None:
                         }
                     )
                     telemetry.mark_active()
+                session_max_secs = int(settings.max_session_duration_seconds)
+                session_expires_at_ms = int((time.time() + session_max_secs) * 1000)
                 await bundle.task.queue_frame(
                     OutputTransportMessageUrgentFrame(
                         message=make_control_event(
@@ -932,6 +972,8 @@ async def voice_websocket(websocket: WebSocket) -> None:
                             agent_id=agent_config.agent_id,
                             agent_name=agent_config.name,
                             voice_id=agent_config.voice_id,
+                            max_duration_seconds=session_max_secs,
+                            session_expires_at_ms=session_expires_at_ms,
                         )
                     )
                 )
@@ -973,6 +1015,38 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     background_tasks.add(idle_task)
                     idle_task.add_done_callback(background_tasks.discard)
 
+                async def _watch_duration_warning() -> None:
+                    warn_lead = 30
+                    delay = settings.max_session_duration_seconds - warn_lead
+                    if delay <= 0:
+                        return
+                    try:
+                        await asyncio.sleep(delay)
+                    except asyncio.CancelledError:
+                        return
+                    if end_requested:
+                        return
+                    metrics.log_event(
+                        "session_duration_warning",
+                        remaining_seconds=warn_lead,
+                    )
+                    await _send_json_safe(
+                        websocket,
+                        make_control_event(
+                            "session_duration_warning",
+                            session_id=session_id,
+                            remaining_seconds=warn_lead,
+                        ),
+                    )
+
+                warning_task: asyncio.Task[None] | None = None
+                if settings.max_session_duration_seconds > 30:
+                    warning_task = asyncio.create_task(
+                        _watch_duration_warning(), name=f"durwarn-{session_id}"
+                    )
+                    background_tasks.add(warning_task)
+                    warning_task.add_done_callback(background_tasks.discard)
+
                 # Reset idle timer right before entering the active run loop so
                 # initialization latency never eats into the user's idle window.
                 idle_tracker.record_user_activity()
@@ -983,18 +1057,29 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     if idle_task is not None and not idle_task.done():
                         idle_task.cancel()
                         await asyncio.gather(idle_task, return_exceptions=True)
+                    if warning_task is not None and not warning_task.done():
+                        warning_task.cancel()
+                        await asyncio.gather(warning_task, return_exceptions=True)
             except WebSocketDisconnect:
                 end_reason = "client_disconnected"
             except TimeoutError:
-                end_reason = "timeout"
+                end_reason = "max_duration_reached"
+                metrics.log_event("session_expiration_started", reason="max_duration_reached")
+                metrics.log_event("session_end_reason", reason="max_duration_reached")
                 metrics.log_event("session_failure_reason", reason="session_timeout")
+                # Invalidate any unexecuted pending booking/cancellation approvals while
+                # preserving already-executing authorized writes (awaited in cleanup).
+                tm_exp = getattr(bundle, "tool_memory", None)
+                if tm_exp is not None:
+                    tm_exp.invalidate_pending("expired")
+                    tm_exp.invalidate_pending_cancellation("expired")
                 await _send_json_safe(
                     websocket,
                     make_control_event(
                         "error",
                         session_id=session_id,
                         code="session_timeout",
-                        message="Session duration limit reached.",
+                        message="Session duration limit reached. You can start a new call anytime.",
                         retryable=False,
                     ),
                 )
@@ -1039,6 +1124,11 @@ async def voice_websocket(websocket: WebSocket) -> None:
                 except asyncio.CancelledError as exc:
                     cancelled_during_cleanup = exc
                     pipeline_ms, provider_ms = await _cleanup_bundle(bundle, background_tasks)
+                if getattr(bundle, "audio_diagnostics", None) is not None:
+                    metrics.log_event(
+                        "audio_diagnostics_summary",
+                        **bundle.audio_diagnostics.summary(),
+                    )
                 metrics.mark_cleanup_completed(
                     pipeline_shutdown_duration_ms=pipeline_ms,
                     provider_cleanup_duration_ms=provider_ms,

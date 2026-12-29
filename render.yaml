@@ -30,13 +30,73 @@ services:
       - key: DEEPGRAM_STT_MODEL
         value: nova-3
       - key: DEEPGRAM_LANGUAGE
-        value: en
+        value: en-IN
       - key: DEEPGRAM_TTS_EN_MODEL
-        value: aura-asteria-en
+        value: aura-2-vesta-en
+      - key: DEEPGRAM_TTS_SPEED
+        value: "1.0"
+      - key: STT_PRIMARY_PROVIDER
+        value: deepgram
+      - key: STT_FALLBACK_ENABLED
+        value: "false"
+      - key: STT_FALLBACK_PROVIDER
+        value: deepgram
+      - key: GEMINI_STT_MODEL
+        value: gemini-transcribe-live-1
+      - key: GEMINI_STT_LANGUAGE
+        value: en-IN
+      - key: GEMINI_STT_MODE
+        value: VERBATIM
+      - key: STT_CONNECT_TIMEOUT_SECONDS
+        value: "8.0"
+      - key: STT_CUSTOM_VOCABULARY_MAX_TERMS
+        value: "64"
+      - key: STT_AUDIO_QUEUE_MAX_FRAMES
+        value: "50"
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
       - key: GROQ_API_KEY
         sync: false
       - key: GROQ_MODEL
         value: openai/gpt-oss-20b
+      - key: LLM_PRIMARY_PROVIDER
+        value: gemini
+      - key: LLM_PRIMARY_MODEL
+        value: gemini-3.5-flash-lite
+      - key: LLM_FALLBACK_ENABLED
+        value: "true"
+      - key: LLM_FALLBACK_1_PROVIDER
+        value: gemini
+      - key: LLM_FALLBACK_1_MODEL
+        value: gemini-3.1-flash-lite
+      - key: LLM_FALLBACK_2_PROVIDER
+        value: groq
+      - key: LLM_FALLBACK_2_MODEL
+        value: openai/gpt-oss-20b
+      - key: LLM_REQUEST_TIMEOUT_SECONDS
+        value: "10.0"
+      - key: LLM_FIRST_CONTENT_TIMEOUT_SECONDS
+        value: "2.2"
+      - key: LLM_TOTAL_FIRST_CONTENT_BUDGET_SECONDS
+        value: "3.8"
+      - key: LLM_TURN_BUDGET_SECONDS
+        value: "12.0"
+      - key: LLM_FAILOVER_STRATEGY
+        value: budgeted_chain
+      - key: LLM_MAX_FAILOVER_DURATION_SECONDS
+        value: "12.0"
+      - key: TOOL_ACK_DELAY_SECONDS
+        value: "0.9"
+      - key: LLM_COOLDOWN_DEFAULT_SECONDS
+        value: "60.0"
+      - key: LLM_COOLDOWN_MAX_SECONDS
+        value: "300.0"
+      - key: LLM_GEMINI_REASONING_EFFORT
+        value: minimal
+      - key: LLM_GROQ_REASONING_EFFORT
+        value: low
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_EMBEDDING_MODEL
@@ -87,6 +147,12 @@ services:
         value: "750"
       - key: TURNSENSE_MIN_SPEECH_MS
         value: "150"
+      - key: RAG_ADAPTIVE_CONTEXT_ENABLED
+        value: "true"
+      - key: RAG_ADAPTIVE_TARGET_K
+        value: "3"
+      - key: RAG_ADAPTIVE_MAX_K
+        value: "5"
       - key: ENABLE_SESSION_HISTORY
         value: "true"
       - key: ENABLE_TRANSCRIPT_STORAGE

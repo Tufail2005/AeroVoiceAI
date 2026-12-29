@@ -38,6 +38,24 @@ def _ms(start: float | None, end: float | None) -> float | None:
     return round((end - start) * 1000.0, 2)
 
 
+def _sanitize_sources_for_log(sources: object) -> object:
+    """Strip document titles and excerpts from application logs while preserving counts/IDs."""
+    if not isinstance(sources, list):
+        return sources
+    sanitized: list[dict[str, object]] = []
+    for item in sources:
+        if isinstance(item, dict):
+            sanitized.append(
+                {
+                    "source_id": item.get("source_id"),
+                    "page_start": item.get("page_start"),
+                    "page_end": item.get("page_end"),
+                    "chunk_type": item.get("chunk_type"),
+                }
+            )
+    return sanitized
+
+
 @dataclass(slots=True)
 class GenerationRecord:
     """Monotonic timestamps and ownership metadata for one assistant generation."""
@@ -75,6 +93,54 @@ class GenerationRecord:
     first_interim_during_assistant_at: float | None = None
     stt_latency_status: str = "unavailable_no_vad"
     end_to_end_status: str = "unavailable_no_speech_end_signal"
+    # LLM provider & failover observability (Milestone 7.2.2)
+    requested_provider: str | None = None
+    requested_model: str | None = None
+    effective_provider: str | None = None
+    effective_model: str | None = None
+    attempt_count: int = 0
+    fallback_count: int = 0
+    fallback_reason: str | None = None
+    provider_error_code: str | None = None
+    provider_attempt_duration_ms: float | None = None
+    fallback_delay_ms: float | None = None
+    effective_llm_ttft_ms: float | None = None
+    total_llm_ttft_ms: float | None = None
+    generation_failure_status: str | None = None
+    # First-content timeout & headers-vs-TTFT breakdown (Milestone 7.2.3)
+    provider_headers_ms: float | None = None
+    first_token_timeout_ms: float | None = None
+    first_token_timed_out: bool = False
+    orchestration_total_ms: float | None = None
+    time_to_first_speakable_text_ms: float | None = None
+    time_to_first_audio_ms: float | None = None
+    # Incremental streaming TTS milestones (Milestone 7.2.6)
+    first_speakable_text_at: float | None = None
+    first_tts_submission_at: float | None = None
+    # Deterministic error announcement / tool acknowledgement / tool response classification
+    is_error_announcement: bool = False
+    is_tool_acknowledgement: bool = False
+    is_retrieval_acknowledgement: bool = False
+    is_tool_response: bool = False
+    tool_call_id: str | None = None
+    tool_response_strategy: str | None = None
+    tool_result_received_at: float | None = None
+    error_source_generation_id: int | None = None
+    acknowledgement_duration_ms: float | None = None
+    queue_wait_ms: float | None = None
+    # Per-generation audio accounting & fail-closed playback verification (M7.4.3.4)
+    tts_pcm_frames_received: int = 0
+    tts_pcm_bytes_received: int = 0
+    audio_frames_queued: int = 0
+    audio_frames_sent: int = 0
+    audio_bytes_sent: int = 0
+    last_audio_sent_at: float | None = None
+    audio_context_id: str | None = None
+    audio_completion_status: str = "playback_unverified"
+    tts_retry_count: int = 0
+    is_tts_retry: bool = False
+    retry_source_generation_id: int | None = None
+    superseded_by_generation_id: int | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -162,6 +228,68 @@ class GenerationRecord:
             "turn_duration_ms": _ms(self.turn_committed_at, self.completed_at),
             "stt_latency_status": stt_status,
             "end_to_end_status": e2e_status,
+            "requested_provider": self.requested_provider,
+            "requested_model": self.requested_model,
+            "effective_provider": self.effective_provider,
+            "effective_model": self.effective_model,
+            "attempt_count": self.attempt_count,
+            "fallback_count": self.fallback_count,
+            "fallback_reason": self.fallback_reason,
+            "provider_error_code": self.provider_error_code,
+            "provider_attempt_duration_ms": self.provider_attempt_duration_ms,
+            "fallback_delay_ms": self.fallback_delay_ms,
+            "effective_llm_ttft_ms": self.effective_llm_ttft_ms,
+            "total_llm_ttft_ms": self.total_llm_ttft_ms,
+            "generation_failure_status": self.generation_failure_status,
+            "provider_headers_ms": self.provider_headers_ms,
+            "first_token_timeout_ms": self.first_token_timeout_ms,
+            "first_token_timed_out": self.first_token_timed_out,
+            "orchestration_total_ms": self.orchestration_total_ms,
+            "time_to_first_speakable_text_ms": self.time_to_first_speakable_text_ms,
+            "time_to_first_audio_ms": (
+                self.time_to_first_audio_ms
+                if self.time_to_first_audio_ms is not None
+                else _ms(self.vad_speech_stopped_at or self.turn_committed_at, valid_first_audio_sent)
+            ),
+            # Milestone 7.2.6 streaming TTS breakdown
+            "llm_first_token_ms": _ms(self.turn_committed_at or self.llm_request_started_at, self.llm_first_token_at),
+            "first_speakable_text_ms": _ms(self.turn_committed_at or self.llm_request_started_at, self.first_speakable_text_at),
+            "first_tts_submission_ms": _ms(self.turn_committed_at or self.llm_request_started_at, self.first_tts_submission_at),
+            "first_tts_audio_ms": _ms(self.turn_committed_at or self.llm_request_started_at, self.tts_first_audio_at),
+            "first_audio_sent_ms": _ms(self.turn_committed_at or self.llm_request_started_at, valid_first_audio_sent),
+            "first_token_to_first_audio_ms": _ms(self.llm_first_token_at, valid_first_audio_sent),
+            "first_speakable_to_tts_submission_ms": _ms(self.first_speakable_text_at, self.first_tts_submission_at),
+            "is_error_announcement": self.is_error_announcement,
+            "is_tool_acknowledgement": self.is_tool_acknowledgement,
+            "is_retrieval_acknowledgement": self.is_retrieval_acknowledgement,
+            "turn_commit_to_ack_audio_ms": (
+                _ms(self.turn_committed_at, valid_first_audio_sent)
+                if (self.is_tool_acknowledgement or self.is_retrieval_acknowledgement)
+                else None
+            ),
+            "turn_commit_to_substantive_audio_ms": (
+                _ms(self.turn_committed_at, valid_first_audio_sent)
+                if not (
+                    self.is_error_announcement
+                    or self.is_tool_acknowledgement
+                    or self.is_retrieval_acknowledgement
+                    or self.is_cancelled_or_failed
+                )
+                else None
+            ),
+            "acknowledgement_duration_ms": self.acknowledgement_duration_ms,
+            "queue_wait_ms": self.queue_wait_ms,
+            "error_source_generation_id": self.error_source_generation_id,
+            "tts_pcm_frames_received": self.tts_pcm_frames_received,
+            "tts_pcm_bytes_received": self.tts_pcm_bytes_received,
+            "audio_frames_queued": self.audio_frames_queued,
+            "audio_frames_sent": self.audio_frames_sent,
+            "audio_bytes_sent": self.audio_bytes_sent,
+            "audio_context_id": self.audio_context_id,
+            "audio_completion_status": self.audio_completion_status,
+            "tts_retry_count": self.tts_retry_count,
+            "is_tts_retry": self.is_tts_retry,
+            "retry_source_generation_id": self.retry_source_generation_id,
         }
 
 
@@ -212,6 +340,13 @@ class SessionMetrics:
         default_factory=dict
     )
     _vad_stop_timestamps: dict[int, float] = field(default_factory=dict)
+    _vad_start_timestamps: dict[int, float] = field(default_factory=dict)
+    _first_interim_logged_turns: set[int] = field(default_factory=set)
+    _last_abandoned_turn_id: int | None = None
+    _last_abandoned_at: float | None = None
+    _last_abandoned_reason: str | None = None
+    _last_reported_stt_drops: int = 0
+    _late_transcript_count: int = 0
     _generations: dict[int, GenerationRecord] = field(default_factory=dict)
     _active_llm_gen_id: int | None = None
     _active_tts_gen_id: int | None = None
@@ -225,10 +360,20 @@ class SessionMetrics:
     stale_text_rejected: int = 0
     interrupted_count: int = 0
     duplicate_interruptions_suppressed: int = 0
+    # M7.4.3.4 audio integrity & recovery counters
+    tts_zero_audio_detected: int = 0
+    tts_context_ownership_mismatch: int = 0
+    tts_retry_started: int = 0
+    tts_retry_completed: int = 0
+    tts_retry_failed: int = 0
+    playback_ack_rejected: int = 0
+    substantive_response_missing: int = 0
+    required_tool_not_invoked: int = 0
     _completed_turns: deque[dict[str, object]] = field(
         default_factory=lambda: deque(maxlen=MAX_COMPLETED_RECORDS)
     )
     telemetry: Any = None
+    diagnostic_logs: bool = False
     _interruption_state: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     @property
@@ -275,7 +420,22 @@ class SessionMetrics:
             payload["generation_id"] = generation_id
         if duration_ms is not None:
             payload["duration_ms"] = duration_ms
-        payload.update(extra)
+        # Privacy: never emit raw transcripts, assistant content, or document excerpts
+        # into application logs when diagnostic logging is disabled. Telemetry forwarding
+        # below independently gates DB transcript storage on ENABLE_TRANSCRIPT_STORAGE and
+        # preserves authorized frontend source display.
+        if self.diagnostic_logs:
+            log_extra = extra
+        else:
+            log_extra = {}
+            for k, v in extra.items():
+                if k in ("transcript_text", "assistant_text", "response_text", "raw_arguments"):
+                    continue
+                if k == "sources":
+                    log_extra[k] = _sanitize_sources_for_log(v)
+                    continue
+                log_extra[k] = v
+        payload.update(log_extra)
         logger.info("voice_metric", extra=payload)
         if self.telemetry is not None:
             self._forward_to_telemetry(event, turn_id=turn_id, generation_id=generation_id, duration_ms=duration_ms, extra=extra)
@@ -294,6 +454,38 @@ class SessionMetrics:
         try:
             if event in ("provider_failure", "session_failure_reason"):
                 tel.record_error()
+                if event == "provider_failure" and generation_id is not None and generation_id >= 1:
+                    rec = self._generations.get(generation_id)
+                    tel.record_generation(
+                        generation_id=generation_id,
+                        turn_id=turn_id,
+                        completion_status="failed",
+                        started_at=rec.started_wall_at if rec is not None else None,
+                        completed_at=rec.ended_wall_at if rec is not None else datetime.now(UTC),
+                        server_tx_status="cancelled",
+                        browser_playback_status="not_applicable",
+                        latency_metrics={
+                            k: v
+                            for k, v in extra.items()
+                            if k
+                            in (
+                                "requested_provider",
+                                "requested_model",
+                                "effective_provider",
+                                "effective_model",
+                                "attempt_count",
+                                "fallback_count",
+                                "fallback_reason",
+                                "provider_error_code",
+                                "provider_attempt_duration_ms",
+                                "fallback_delay_ms",
+                                "effective_llm_ttft_ms",
+                                "total_llm_ttft_ms",
+                                "generation_failure_status",
+                            )
+                            and v is not None
+                        },
+                    )
             elif event == "user_turn_committed" and turn_id is not None and turn_id >= 1:
                 tel.record_turn(
                     turn_id=turn_id,
@@ -410,6 +602,31 @@ class SessionMetrics:
                     execution_duration_ms=duration_ms,
                     sanitized_summary=f"Booking {raw_outcome}",
                     error_code=str(extra.get("error_code") or extra.get("reason")) if (extra.get("error_code") or extra.get("reason")) else None,
+                )
+            elif event in (
+                "cancellation_committed",
+                "cancellation_declined",
+                "cancellation_outcome_unknown",
+                "cancellation_already_cancelled",
+            ):
+                cxl_status_map = {
+                    "cancellation_committed": ("cancelled", "cancelled"),
+                    "cancellation_declined": ("confirmation_declined", "declined"),
+                    "cancellation_outcome_unknown": ("outcome_unknown", "outcome_unknown"),
+                    "cancellation_already_cancelled": ("completed", "already_cancelled"),
+                }
+                exec_status, conf_status = cxl_status_map[event]
+                tel.record_tool_event(
+                    execution_id=str(extra.get("confirmation_id") or f"cxl_t{turn_id}_g{generation_id}"),
+                    tool_name="cancel_appointment",
+                    execution_status=exec_status,
+                    confirmation_status=conf_status,
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    booking_reference=str(extra.get("booking_reference")) if extra.get("booking_reference") else None,
+                    execution_duration_ms=duration_ms,
+                    sanitized_summary=f"Cancellation {conf_status}",
+                    error_code=str(extra.get("reason")) if extra.get("reason") else None,
                 )
             elif event in (
                 "playback_pause_requested",
@@ -598,6 +815,7 @@ class SessionMetrics:
         if not self.is_generation_allowed_for_audio(generation_id):
             return
         rec = self._generations[generation_id]
+        rec.audio_frames_queued += 1
         if rec.audio_first_queued_at is None:
             rec.audio_first_queued_at = time.perf_counter()
             self._log(
@@ -621,6 +839,8 @@ class SessionMetrics:
         rec = self._generations[generation_id]
         if rec.audio_first_dequeued_at is None:
             rec.audio_first_dequeued_at = time.perf_counter()
+            if queue_wait_ms is not None:
+                rec.queue_wait_ms = round(queue_wait_ms, 2)
             self._log(
                 "audio_first_dequeued",
                 turn_id=rec.turn_id,
@@ -658,11 +878,76 @@ class SessionMetrics:
         return rec
 
     def acknowledge_browser_playback_completed(self, generation_id: int) -> bool:
-        """Finalize generation upon browser ``playback_completed`` ack (idempotent)."""
+        """Fail-closed browser ``playback_completed`` acknowledgement (idempotent).
+
+        Never establishes successful playback when zero PCM bytes were received,
+        zero audio bytes were transmitted, or the generation is cancelled,
+        interrupted, failed, superseded, or already completed.
+        """
         rec = self._generations.get(generation_id)
-        if rec is None or rec.is_cancelled_or_failed or rec.state == "completed":
+        if rec is None:
+            self.playback_ack_rejected += 1
+            self._log(
+                "playback_ack_rejected",
+                generation_id=generation_id,
+                reason="unknown_generation",
+            )
             return False
+        # Check superseded BEFORE generic completed state so a single late ack
+        # for a superseded inline generation is classified accurately (not duplicate_ack).
+        if rec.superseded_by_generation_id is not None:
+            self.playback_ack_rejected += 1
+            if rec.audio_bytes_sent <= 0:
+                rec.audio_completion_status = "superseded"
+            self._log(
+                "playback_ack_rejected",
+                turn_id=rec.turn_id,
+                generation_id=generation_id,
+                reason="superseded",
+            )
+            return False
+        if rec.is_cancelled_or_failed or rec.state == "completed":
+            self.playback_ack_rejected += 1
+            self._log(
+                "playback_ack_rejected",
+                turn_id=rec.turn_id,
+                generation_id=generation_id,
+                reason=(
+                    "duplicate_ack"
+                    if rec.state == "completed"
+                    else f"invalid_state_{rec.state}"
+                ),
+            )
+            return False
+        if rec.audio_completion_status == "completed_without_audio" or (
+            rec.tts_pcm_bytes_received <= 0
+            or rec.audio_bytes_sent <= 0
+            or rec.first_audio_sent_at is None
+        ):
+            self.playback_ack_rejected += 1
+            rec.audio_completion_status = "completed_without_audio"
+            self._log(
+                "playback_ack_rejected",
+                turn_id=rec.turn_id,
+                generation_id=generation_id,
+                reason="zero_audio",
+                tts_pcm_bytes_received=rec.tts_pcm_bytes_received,
+                audio_bytes_sent=rec.audio_bytes_sent,
+            )
+            return False
+        if rec.server_tx_completed_at is None:
+            self.playback_ack_rejected += 1
+            rec.audio_completion_status = "playback_unverified"
+            self._log(
+                "playback_ack_rejected",
+                turn_id=rec.turn_id,
+                generation_id=generation_id,
+                reason="server_tx_incomplete",
+            )
+            return False
+
         rec.browser_playback_completed_at = time.perf_counter()
+        rec.audio_completion_status = "completed_with_audio"
         rec.state = "completed"
         rec.completed_at = rec.browser_playback_completed_at
         rec.ended_wall_at = datetime.now(UTC)
@@ -673,8 +958,51 @@ class SessionMetrics:
         summary = rec.summary()
         self._completed_turns.append(summary)
         self._log("browser_playback_completed", **summary)
+        if rec.is_tts_retry:
+            self.tts_retry_completed += 1
+            self._log(
+                "tts_retry_completed",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                source_generation_id=rec.retry_source_generation_id,
+                audio_bytes_sent=rec.audio_bytes_sent,
+            )
+        if rec.is_tool_response:
+            self._log(
+                "tool_response_playback_completed",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                tool_call_id=rec.tool_call_id,
+                strategy=rec.tool_response_strategy,
+                duration_ms=_ms(rec.tool_result_received_at, rec.browser_playback_completed_at),
+            )
         self._evict_old_records()
         return True
+
+    def mark_audio_completed_without_audio(
+        self,
+        generation_id: int,
+        *,
+        context_id: str | None = None,
+        reason: str = "zero_pcm_received",
+    ) -> GenerationRecord | None:
+        """Mark a generation as having completed synthesis with zero PCM bytes."""
+        rec = self._generations.get(generation_id)
+        if rec is None or rec.is_cancelled_or_failed:
+            return None
+        if rec.tts_pcm_bytes_received > 0 or rec.audio_bytes_sent > 0:
+            return rec
+        if rec.audio_completion_status != "completed_without_audio":
+            rec.audio_completion_status = "completed_without_audio"
+            self.tts_zero_audio_detected += 1
+            self._log(
+                "tts_zero_audio_detected",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                context_id=context_id or rec.audio_context_id,
+                reason=reason,
+            )
+        return rec
 
     def mark_first_interim_during_assistant(self, generation_id: int) -> None:
         rec = self._generations.get(generation_id)
@@ -711,8 +1039,11 @@ class SessionMetrics:
         rec = self._generations[generation_id]
         if rec.tts_first_audio_at is None:
             return
+        now = time.perf_counter()
+        rec.audio_frames_sent += 1
+        rec.audio_bytes_sent += num_bytes
+        rec.last_audio_sent_at = now
         if rec.first_audio_sent_at is None:
-            now = time.perf_counter()
             if now >= rec.tts_first_audio_at:
                 rec.first_audio_sent_at = now
                 if rec.state in ("pending", "generating", "synthesizing"):
@@ -724,6 +1055,15 @@ class SessionMetrics:
                     duration_ms=_ms(rec.turn_committed_at, rec.first_audio_sent_at),
                     tts_to_sent_ms=_ms(rec.tts_first_audio_at, rec.first_audio_sent_at),
                 )
+                if rec.is_tool_response:
+                    self._log(
+                        "tool_response_first_audio_sent",
+                        turn_id=rec.turn_id,
+                        generation_id=rec.generation_id,
+                        tool_call_id=rec.tool_call_id,
+                        strategy=rec.tool_response_strategy,
+                        duration_ms=_ms(rec.tool_result_received_at, rec.first_audio_sent_at),
+                    )
 
     def invalidate_active_generation(
         self,
@@ -909,6 +1249,231 @@ class SessionMetrics:
         self._evict_old_records()
         return rec
 
+    def start_error_announcement_generation(
+        self,
+        *,
+        turn_id: int | None = None,
+        source_generation_id: int | None = None,
+    ) -> GenerationRecord:
+        """Allocate a dedicated generation for a spoken deterministic error announcement.
+
+        Leaves the failed LLM generation in ``failed`` state while giving the
+        Deepgram TTS announcement its own valid ownership and pending TTS slot.
+        """
+        resolved_turn_id = turn_id if turn_id is not None else 0
+        self._generation_counter += 1
+        gen_id = self._generation_counter
+        rec = GenerationRecord(
+            session_id=self.session_id,
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            state="synthesizing",
+            is_error_announcement=True,
+            error_source_generation_id=source_generation_id,
+        )
+        self._generations[gen_id] = rec
+        self.enqueue_tts_generation(gen_id)
+        self._active_tts_gen_id = gen_id
+        self._log(
+            "error_announcement_generation_started",
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            source_generation_id=source_generation_id,
+        )
+        self._evict_old_records()
+        return rec
+
+    def start_tool_ack_generation(
+        self,
+        *,
+        turn_id: int | None = None,
+        source_generation_id: int | None = None,
+    ) -> GenerationRecord:
+        """Allocate a dedicated generation for a slow-tool spoken acknowledgement.
+
+        Distinct from ``start_error_announcement_generation`` so telemetry never
+        misclassifies a normal tool acknowledgement as an error announcement.
+        """
+        resolved_turn_id = turn_id if turn_id is not None else 0
+        self._generation_counter += 1
+        gen_id = self._generation_counter
+        rec = GenerationRecord(
+            session_id=self.session_id,
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            state="synthesizing",
+            is_error_announcement=False,
+            is_tool_acknowledgement=True,
+            error_source_generation_id=source_generation_id,
+        )
+        self._generations[gen_id] = rec
+        self.enqueue_tts_generation(gen_id)
+        self._active_tts_gen_id = gen_id
+        self._log(
+            "tool_ack_generation_started",
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            source_generation_id=source_generation_id,
+        )
+        self._evict_old_records()
+        return rec
+
+    def start_retrieval_ack_generation(
+        self,
+        *,
+        turn_id: int | None = None,
+        source_generation_id: int | None = None,
+    ) -> GenerationRecord:
+        """Allocate a dedicated generation for a parallel slow-retrieval acknowledgement.
+
+        Excluded from substantive answer latency analytics and never appended to
+        conversation history.
+        """
+        resolved_turn_id = turn_id if turn_id is not None else 0
+        self._generation_counter += 1
+        gen_id = self._generation_counter
+        rec = GenerationRecord(
+            session_id=self.session_id,
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            state="synthesizing",
+            is_error_announcement=False,
+            is_tool_acknowledgement=False,
+            is_retrieval_acknowledgement=True,
+            error_source_generation_id=source_generation_id,
+        )
+        # Preserve originating turn_committed_at for perceived ack latency measurement.
+        if source_generation_id is not None:
+            src = self._generations.get(source_generation_id)
+            if src is not None:
+                rec.turn_committed_at = src.turn_committed_at
+        self._generations[gen_id] = rec
+        self.enqueue_tts_generation(gen_id)
+        self._active_tts_gen_id = gen_id
+        self._log(
+            "retrieval_ack_generation_started",
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            source_generation_id=source_generation_id,
+            is_retrieval_acknowledgement=True,
+        )
+        self._evict_old_records()
+        return rec
+
+    def start_tool_response_generation(
+        self,
+        *,
+        turn_id: int | None = None,
+        source_generation_id: int | None = None,
+        tool_call_id: str | None = None,
+        strategy: str = "deterministic_direct",
+        tool_result_received_at: float | None = None,
+    ) -> GenerationRecord:
+        """Allocate a fresh generation for a substantive spoken tool result."""
+        resolved_turn_id = turn_id if turn_id is not None else 0
+        self._generation_counter += 1
+        gen_id = self._generation_counter
+        rec = GenerationRecord(
+            session_id=self.session_id,
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            state="synthesizing" if strategy == "deterministic_direct" else "generating",
+            is_tool_response=True,
+            tool_call_id=tool_call_id,
+            tool_response_strategy=strategy,
+            tool_result_received_at=tool_result_received_at or time.perf_counter(),
+            error_source_generation_id=source_generation_id,
+        )
+        # Close the superseded originating LLM generation when deterministic_direct
+        # takes ownership so it can never remain interruptible after the response finishes.
+        if strategy == "deterministic_direct" and source_generation_id is not None:
+            src = self._generations.get(source_generation_id)
+            if src is not None and not src.is_terminal and not src.is_tool_response:
+                src.state = "completed"
+                src.superseded_by_generation_id = gen_id
+                if src.audio_bytes_sent <= 0:
+                    src.audio_completion_status = "superseded"
+                src.completed_at = time.perf_counter()
+                src.ended_wall_at = datetime.now(UTC)
+            if self._active_llm_gen_id == source_generation_id:
+                self._active_llm_gen_id = None
+        self._generations[gen_id] = rec
+        if strategy == "deterministic_direct":
+            self.enqueue_tts_generation(gen_id)
+            self._active_tts_gen_id = gen_id
+        else:
+            self._active_llm_gen_id = gen_id
+        self._log(
+            "tool_response_generation_created",
+            turn_id=resolved_turn_id,
+            generation_id=gen_id,
+            source_generation_id=source_generation_id,
+            tool_call_id=tool_call_id,
+            strategy=strategy,
+        )
+        self._evict_old_records()
+        return rec
+
+    def start_tts_retry_generation(
+        self,
+        *,
+        source_generation_id: int,
+    ) -> GenerationRecord | None:
+        """Allocate a single bounded fresh generation to retry a zero-audio TTS utterance.
+
+        Never repeats business tool execution and allows at most one retry per
+        source generation.
+        """
+        src = self._generations.get(source_generation_id)
+        if src is None or src.is_cancelled_or_failed or src.tts_retry_count >= 1 or src.is_tts_retry:
+            return None
+        if src.audio_bytes_sent > 0 or src.tts_pcm_bytes_received > 0:
+            return None
+        src.tts_retry_count += 1
+        src.superseded_by_generation_id = self._generation_counter + 1
+        self._generation_counter += 1
+        gen_id = self._generation_counter
+        rec = GenerationRecord(
+            session_id=self.session_id,
+            turn_id=src.turn_id,
+            generation_id=gen_id,
+            state="synthesizing",
+            spoken_text=src.spoken_text,
+            assistant_text=src.assistant_text,
+            is_tool_response=src.is_tool_response,
+            tool_call_id=src.tool_call_id,
+            tool_response_strategy=src.tool_response_strategy,
+            tool_result_received_at=src.tool_result_received_at,
+            is_tts_retry=True,
+            retry_source_generation_id=source_generation_id,
+            error_source_generation_id=source_generation_id,
+        )
+        self._generations[gen_id] = rec
+        self.enqueue_tts_generation(gen_id)
+        self._active_tts_gen_id = gen_id
+        self.tts_retry_started += 1
+        self._log(
+            "tts_retry_started",
+            turn_id=rec.turn_id,
+            generation_id=gen_id,
+            source_generation_id=source_generation_id,
+        )
+        self._evict_old_records()
+        return rec
+
+    def audio_integrity_summary(self) -> dict[str, int]:
+        """Return bounded session-level M7.4.3.4 audio integrity and recovery counters."""
+        return {
+            "tts_zero_audio_detected": self.tts_zero_audio_detected,
+            "tts_context_ownership_mismatch": self.tts_context_ownership_mismatch,
+            "tts_retry_started": self.tts_retry_started,
+            "tts_retry_completed": self.tts_retry_completed,
+            "tts_retry_failed": self.tts_retry_failed,
+            "playback_ack_rejected": self.playback_ack_rejected,
+            "substantive_response_missing": self.substantive_response_missing,
+            "required_tool_not_invoked": self.required_tool_not_invoked,
+        }
+
     def get_generation(self, generation_id: int) -> GenerationRecord | None:
         return self._generations.get(generation_id)
 
@@ -998,6 +1563,54 @@ class SessionMetrics:
             return self._active_tts_gen_id
         return self._active_llm_gen_id
 
+    def mark_vad_speech_started_raw(self, turn_id: int | None = None) -> int:
+        tid = turn_id if turn_id is not None else self.ensure_user_turn()
+        now = time.perf_counter()
+        if tid not in self._vad_start_timestamps:
+            self._vad_start_timestamps[tid] = now
+        self._log("vad_speech_started_raw", turn_id=tid)
+        return tid
+
+    def mark_vad_speech_stopped_raw(self, turn_id: int | None = None) -> int:
+        tid = turn_id if turn_id is not None else self.ensure_user_turn()
+        now = time.perf_counter()
+        # Always advance to the latest VAD stop within the same turn so continued
+        # user speech is measured from the final speech stop, not an earlier pause.
+        self._vad_stop_timestamps[tid] = now
+        vad_start = self._vad_start_timestamps.get(tid)
+        self._log(
+            "vad_speech_stopped_raw",
+            turn_id=tid,
+            speech_duration_ms=_ms(vad_start, now),
+        )
+        return tid
+
+    def mark_first_stt_interim(self, turn_id: int | None = None) -> int:
+        tid = turn_id if turn_id is not None else self.ensure_user_turn()
+        if tid not in self._first_interim_logged_turns:
+            self._first_interim_logged_turns.add(tid)
+            now = time.perf_counter()
+            vad_start = self._vad_start_timestamps.get(tid)
+            self._log(
+                "first_stt_interim",
+                turn_id=tid,
+                vad_start_to_interim_ms=_ms(vad_start, now),
+            )
+            if len(self._first_interim_logged_turns) > MAX_COMPLETED_RECORDS * 2:
+                self._first_interim_logged_turns.clear()
+        return tid
+
+    def record_stt_audio_stats(self, *, queue_size: int, dropped_frames: int) -> None:
+        if dropped_frames > self._last_reported_stt_drops:
+            delta = dropped_frames - self._last_reported_stt_drops
+            self._last_reported_stt_drops = dropped_frames
+            self._log(
+                "stt_audio_queue_dropped",
+                queue_size=queue_size,
+                dropped_delta=delta,
+                dropped_total=dropped_frames,
+            )
+
     def mark_vad_speech_stopped(self, turn_id: int | None = None) -> int:
         tid = turn_id if turn_id is not None else self.ensure_user_turn()
         if tid not in self._vad_stop_timestamps:
@@ -1006,11 +1619,82 @@ class SessionMetrics:
         return tid
 
     def mark_final_transcript(self, turn_id: int | None = None) -> int:
-        tid = turn_id if turn_id is not None else self.ensure_user_turn()
+        had_active = self._active_user_turn_id is not None
         now = time.perf_counter()
-        _, committed_at = self._user_turn_timestamps.get(tid, (None, None))
-        self._user_turn_timestamps[tid] = (now, committed_at)
-        self._log("final_transcript_received", turn_id=tid)
+        # Recover original turn ownership when a late final arrives shortly after
+        # an empty_transcript abandonment AND no new independent utterance has started.
+        if (
+            turn_id is None
+            and not had_active
+            and self._last_abandoned_turn_id is not None
+            and self._last_abandoned_at is not None
+            and self._last_abandoned_reason == "empty_transcript"
+            and (now - self._last_abandoned_at) <= 8.0
+        ):
+            recovered_tid = self._last_abandoned_turn_id
+            abandoned_to_arrival_ms = _ms(self._last_abandoned_at, now)
+            self._late_transcript_count += 1
+            self._log(
+                "stt_final_delayed",
+                turn_id=recovered_tid,
+                abandoned_to_arrival_ms=abandoned_to_arrival_ms,
+                late_transcript_count=self._late_transcript_count,
+            )
+            self._log(
+                "stt_turn_recovery_started",
+                turn_id=recovered_tid,
+            )
+            self._active_user_turn_id = recovered_tid
+            self._user_turn_timestamps[recovered_tid] = (now, None)
+            self._last_abandoned_turn_id = None
+            self._last_abandoned_at = None
+            self._last_abandoned_reason = None
+            self._log(
+                "stt_turn_recovered",
+                turn_id=recovered_tid,
+                abandoned_to_arrival_ms=abandoned_to_arrival_ms,
+            )
+            tid = recovered_tid
+        else:
+            tid = turn_id if turn_id is not None else self.ensure_user_turn()
+            # If a new independent utterance already started while an abandonment was
+            # pending, do not steal the new turn ID — record orphaned telemetry instead.
+            if (
+                self._last_abandoned_turn_id is not None
+                and self._last_abandoned_at is not None
+                and (now - self._last_abandoned_at) <= 10.0
+                and tid != self._last_abandoned_turn_id
+            ):
+                if tid in self._vad_start_timestamps:
+                    self._log(
+                        "stt_transcript_orphaned",
+                        turn_id=tid,
+                        originating_turn_id=self._last_abandoned_turn_id,
+                        abandoned_reason=self._last_abandoned_reason,
+                        abandoned_to_arrival_ms=_ms(self._last_abandoned_at, now),
+                    )
+                else:
+                    self._late_transcript_count += 1
+                    self._log(
+                        "late_transcript_received",
+                        turn_id=tid,
+                        originating_turn_id=self._last_abandoned_turn_id,
+                        abandoned_reason=self._last_abandoned_reason,
+                        abandoned_to_arrival_ms=_ms(self._last_abandoned_at, now),
+                        late_transcript_count=self._late_transcript_count,
+                    )
+                self._last_abandoned_turn_id = None
+                self._last_abandoned_at = None
+                self._last_abandoned_reason = None
+            _, committed_at = self._user_turn_timestamps.get(tid, (None, None))
+            self._user_turn_timestamps[tid] = (now, committed_at)
+        vad_stop = self._vad_stop_timestamps.get(tid)
+        self._log(
+            "final_transcript_received",
+            turn_id=tid,
+            vad_stop_to_final_ms=_ms(vad_stop, now),
+            has_vad_start=tid in self._vad_start_timestamps,
+        )
         return tid
 
     def _evict_old_turns(self) -> None:
@@ -1104,10 +1788,19 @@ class SessionMetrics:
 
     def abandon_turn(self, turn_id: int, *, reason: str = "empty_transcript") -> None:
         """Explicitly abandon a turn (e.g., empty transcript or interim-only)."""
+        self._last_abandoned_turn_id = turn_id
+        self._last_abandoned_at = time.perf_counter()
+        self._last_abandoned_reason = reason
         ct = self._committed_turns.get(turn_id)
         if ct is None:
             self._user_turn_timestamps.pop(turn_id, None)
-            self._log("user_turn_abandoned", turn_id=turn_id, reason=reason)
+            self._log(
+                "user_turn_abandoned",
+                turn_id=turn_id,
+                reason=reason,
+                has_vad_start=turn_id in self._vad_start_timestamps,
+                has_vad_stop=turn_id in self._vad_stop_timestamps,
+            )
             if self._active_user_turn_id == turn_id:
                 self._active_user_turn_id = None
             return
@@ -1147,12 +1840,19 @@ class SessionMetrics:
             if user_message_ref is not None:
                 self._msg_id_to_turn_id[id(user_message_ref)] = tid
             self._latest_committed_turn_id = tid
+            vad_stop = self._vad_stop_timestamps.get(tid)
             self._log(
                 "user_turn_committed",
                 turn_id=tid,
                 transcript_text=transcript_text,
+                stt_final_to_commit_ms=_ms(final_at, committed_at),
+                stt_speech_end_to_commit_ms=_ms(vad_stop, committed_at),
             )
             self._evict_old_turns()
+        # Clear prior abandonment attribution once a valid turn commits.
+        self._last_abandoned_turn_id = None
+        self._last_abandoned_at = None
+        self._last_abandoned_reason = None
         # Next user utterance will start a fresh user turn id.
         if self._active_user_turn_id == tid:
             self._active_user_turn_id = None
@@ -1260,6 +1960,21 @@ class SessionMetrics:
         )
         if rec is None or rec.is_terminal:
             return
+        # Reject stale TTFB reports that arrive before this generation has ever
+        # submitted text to TTS (e.g., an unstopped timer from a failed greeting).
+        if (
+            rec.tts_first_text_at is None
+            and rec.first_tts_submission_at is None
+            and rec.tts_first_audio_at is None
+        ):
+            self._log(
+                "tts_ttfb_ignored_before_tts_start",
+                turn_id=rec.turn_id,
+                generation_id=rec.generation_id,
+                duration_ms=round(value_ms, 2),
+                source="pipecat_metrics_frame",
+            )
+            return
         if rec.tts_ttfb_ms is None:
             rec.tts_ttfb_ms = round(value_ms, 2)
             self._log(
@@ -1296,6 +2011,10 @@ class SessionMetrics:
                 duration_ms=_ms(rec.tts_first_text_at, rec.tts_first_audio_at),
             )
         if num_bytes > 0:
+            rec.tts_pcm_frames_received += 1
+            rec.tts_pcm_bytes_received += num_bytes
+            if context_id and rec.audio_context_id is None:
+                rec.audio_context_id = context_id
             self._enqueue_pending_audio(rec.generation_id, num_bytes)
         return rec
 
@@ -1353,6 +2072,15 @@ class SessionMetrics:
                     duration_ms=_ms(rec.turn_committed_at, rec.first_audio_sent_at),
                     tts_to_sent_ms=_ms(rec.tts_first_audio_at, rec.first_audio_sent_at),
                 )
+                if rec.is_tool_response:
+                    self._log(
+                        "tool_response_first_audio_sent",
+                        turn_id=rec.turn_id,
+                        generation_id=rec.generation_id,
+                        tool_call_id=rec.tool_call_id,
+                        strategy=rec.tool_response_strategy,
+                        duration_ms=_ms(rec.tool_result_received_at, rec.first_audio_sent_at),
+                    )
         return rec.generation_id
 
     def mark_first_audio_sent(self) -> None:
@@ -1390,6 +2118,62 @@ class SessionMetrics:
         summary = rec.summary()
         self._completed_turns.append(summary)
         self._log("generation_cancelled", **summary)
+        self._evict_old_records()
+        return rec
+
+    def record_llm_attempt_metadata(self, generation_id: int, **fields: Any) -> None:
+        """Update LLM provider/failover observability fields on a generation record."""
+        rec = self._generations.get(generation_id)
+        if rec is None:
+            return
+        allowed = (
+            "requested_provider",
+            "requested_model",
+            "effective_provider",
+            "effective_model",
+            "attempt_count",
+            "fallback_count",
+            "fallback_reason",
+            "provider_error_code",
+            "provider_attempt_duration_ms",
+            "fallback_delay_ms",
+            "effective_llm_ttft_ms",
+            "total_llm_ttft_ms",
+            "generation_failure_status",
+            "provider_headers_ms",
+            "first_token_timeout_ms",
+            "first_token_timed_out",
+            "orchestration_total_ms",
+            "time_to_first_speakable_text_ms",
+            "time_to_first_audio_ms",
+        )
+        for key in allowed:
+            if key in fields and fields[key] is not None:
+                setattr(rec, key, fields[key])
+
+    def mark_generation_failed(
+        self,
+        generation_id: int,
+        *,
+        error_code: str,
+        failure_status: str = "provider_failure",
+    ) -> GenerationRecord | None:
+        """Mark a generation as failed so silent failures are never recorded as completed."""
+        rec = self._generations.get(generation_id)
+        if rec is None or rec.is_terminal:
+            return rec
+        rec.state = "failed"
+        rec.provider_error_code = error_code
+        rec.generation_failure_status = failure_status
+        rec.completed_at = time.perf_counter()
+        rec.ended_wall_at = datetime.now(UTC)
+        if self._active_llm_gen_id == generation_id:
+            self._active_llm_gen_id = None
+        if self._active_tts_gen_id == generation_id:
+            self._active_tts_gen_id = None
+        summary = rec.summary()
+        self._completed_turns.append(summary)
+        self._log("provider_failure", **summary)
         self._evict_old_records()
         return rec
 

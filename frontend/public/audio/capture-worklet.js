@@ -7,6 +7,9 @@
 const TARGET_SAMPLE_RATE = 16000;
 const FRAME_SAMPLES = 320;
 const FILTER_TAPS = 31;
+const STATS_REPORT_FRAMES = 50; // ~1 second at 20 ms cadence
+const SILENCE_RMS_THRESHOLD = 0.003;
+const CLIP_THRESHOLD = 0.999;
 
 function float32ToInt16(sample) {
   if (!Number.isFinite(sample)) return 0;
@@ -52,6 +55,14 @@ class AeroVoiceCaptureProcessor extends AudioWorkletProcessor {
     this._frame = new Int16Array(FRAME_SAMPLES);
     this._frameOffset = 0;
     this._muted = false;
+    this._statsFrames = 0;
+    this._statsSamples = 0;
+    this._statsSumSq = 0;
+    this._statsPeak = 0;
+    this._statsClipped = 0;
+    this._statsSilentFrames = 0;
+    this._frameSumSq = 0;
+    this._framePeak = 0;
 
     this.port.onmessage = (event) => {
       const data = event.data;
@@ -73,7 +84,19 @@ class AeroVoiceCaptureProcessor extends AudioWorkletProcessor {
       inputSampleRate: this._inputRate,
       outputSampleRate: TARGET_SAMPLE_RATE,
       frameSamples: FRAME_SAMPLES,
+      filterTaps: this._kernel.length,
     });
+  }
+
+  _resetStats() {
+    this._statsFrames = 0;
+    this._statsSamples = 0;
+    this._statsSumSq = 0;
+    this._statsPeak = 0;
+    this._statsClipped = 0;
+    this._statsSilentFrames = 0;
+    this._frameSumSq = 0;
+    this._framePeak = 0;
   }
 
   _reset() {
@@ -82,15 +105,47 @@ class AeroVoiceCaptureProcessor extends AudioWorkletProcessor {
     this._hasPrev = false;
     this._phase = 0;
     this._frameOffset = 0;
+    this._resetStats();
   }
 
   _pushSample(sample) {
-    this._frame[this._frameOffset++] = float32ToInt16(sample);
+    const safe = Number.isFinite(sample) ? sample : 0;
+    const abs = safe < 0 ? -safe : safe;
+    this._frameSumSq += safe * safe;
+    if (abs > this._framePeak) this._framePeak = abs;
+    if (abs >= CLIP_THRESHOLD) this._statsClipped++;
+
+    this._frame[this._frameOffset++] = float32ToInt16(safe);
     if (this._frameOffset === FRAME_SAMPLES) {
+      const frameRms = Math.sqrt(this._frameSumSq / FRAME_SAMPLES);
+      this._statsFrames++;
+      this._statsSamples += FRAME_SAMPLES;
+      this._statsSumSq += this._frameSumSq;
+      if (this._framePeak > this._statsPeak) this._statsPeak = this._framePeak;
+      if (frameRms < SILENCE_RMS_THRESHOLD) this._statsSilentFrames++;
+      this._frameSumSq = 0;
+      this._framePeak = 0;
+
       const outgoing = this._frame;
       this._frame = new Int16Array(FRAME_SAMPLES);
       this._frameOffset = 0;
       this.port.postMessage(outgoing.buffer, [outgoing.buffer]);
+
+      if (this._statsFrames >= STATS_REPORT_FRAMES) {
+        const rms = Math.sqrt(this._statsSumSq / this._statsSamples);
+        this.port.postMessage({
+          type: "stats",
+          inputSampleRate: this._inputRate,
+          outputSampleRate: TARGET_SAMPLE_RATE,
+          frameCount: this._statsFrames,
+          sampleCount: this._statsSamples,
+          rmsLevel: rms,
+          peakLevel: this._statsPeak,
+          clippedSamples: this._statsClipped,
+          silentFrames: this._statsSilentFrames,
+        });
+        this._resetStats();
+      }
     }
   }
 

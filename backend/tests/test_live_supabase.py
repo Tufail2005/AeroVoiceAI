@@ -28,10 +28,13 @@ from app.config import get_settings
 from app.db.session import normalize_asyncpg_url, set_transaction_identity
 from app.main import create_app
 
-pytestmark = pytest.mark.skipif(
-    os.getenv("RUN_LIVE_SUPABASE_TESTS") != "1",
-    reason="Opt-in live Supabase test (set RUN_LIVE_SUPABASE_TESTS=1).",
-)
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        os.getenv("RUN_LIVE_SUPABASE_TESTS") != "1",
+        reason="Opt-in live Supabase test (set RUN_LIVE_SUPABASE_TESTS=1).",
+    ),
+]
 
 
 def _env_var(name: str) -> str:

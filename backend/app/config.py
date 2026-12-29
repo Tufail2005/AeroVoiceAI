@@ -72,11 +72,53 @@ class Settings(BaseSettings):
     deepgram_api_key: SecretStr | None = None
     deepgram_stt_model: str = "nova-3"
     deepgram_language: str = "en"
+    deepgram_endpointing_ms: int = Field(default=300, ge=0, le=5000)
+    deepgram_utterance_end_ms: int = Field(default=1000, ge=0, le=5000)
+    deepgram_numerals: bool = False
+    deepgram_vad_events: bool = False
+    deepgram_keyterms_enabled: bool = False
+    deepgram_keyterms_max_terms: int = Field(default=40, ge=0, le=100)
     deepgram_tts_en_model: str = "aura-asteria-en"
+    deepgram_tts_speed: float | None = Field(default=None, ge=0.7, le=1.5)
+    enable_audio_diagnostics: bool = True
+
+    # STT Provider & Fallback (default: native Deepgram STT without wrapper)
+    stt_primary_provider: Literal["gemini", "deepgram"] = "deepgram"
+    gemini_stt_model: str = "gemini-transcribe-live-1"
+    gemini_stt_language: str = "en-IN"
+    gemini_stt_mode: Literal["VERBATIM", "SMART"] = "VERBATIM"
+    stt_fallback_enabled: bool = False
+    stt_fallback_provider: Literal["deepgram"] = "deepgram"
+    stt_connect_timeout_seconds: float = Field(default=8.0, gt=1.0, le=30.0)
+    stt_custom_vocabulary_max_terms: int = Field(default=64, ge=0, le=200)
+    stt_audio_queue_max_frames: int = Field(default=50, ge=10, le=200)
+
+    # Cloudflare Workers AI (Milestone 7.2.7)
+    cloudflare_account_id: SecretStr | None = None
+    cloudflare_api_token: SecretStr | None = None
 
     # Groq
     groq_api_key: SecretStr | None = None
     groq_model: str = "openai/gpt-oss-20b"
+
+    # LLM Provider Chain & Failover (Milestone 7.2.2 / 7.2.7)
+    llm_primary_provider: str | None = None
+    llm_primary_model: str | None = None
+    llm_fallback_enabled: bool = False
+    llm_fallback_1_provider: str | None = None
+    llm_fallback_1_model: str | None = None
+    llm_fallback_2_provider: str | None = None
+    llm_fallback_2_model: str | None = None
+    llm_request_timeout_seconds: float = Field(default=10.0, gt=1.0, le=60.0)
+    llm_first_content_timeout_seconds: float = Field(default=2.2, gt=0.5, le=30.0)
+    llm_total_first_content_budget_seconds: float = Field(default=3.8, gt=0.5, le=30.0)
+    llm_turn_budget_seconds: float = Field(default=12.0, gt=1.0, le=60.0)
+    llm_failover_strategy: Literal["sequential", "budgeted_chain", "health_aware"] = "budgeted_chain"
+    llm_max_failover_duration_seconds: float = Field(default=12.0, gt=1.0, le=60.0)
+    llm_cooldown_default_seconds: float = Field(default=60.0, gt=1.0, le=3600.0)
+    llm_cooldown_max_seconds: float = Field(default=300.0, gt=10.0, le=3600.0)
+    llm_gemini_reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] | None = "minimal"
+    llm_groq_reasoning_effort: Literal["none", "default", "low", "medium", "high"] | None = "low"
 
     # Gemini (Milestone 3)
     gemini_api_key: SecretStr | None = None
@@ -129,11 +171,18 @@ class Settings(BaseSettings):
     rag_retrieval_timeout_seconds: float = Field(default=8.0, gt=0.1, le=20.0)
     rag_top_k_candidates: int = Field(default=10, ge=3, le=50)
     rag_final_k: int = Field(default=5, ge=1, le=10)
+    rag_adaptive_context_enabled: bool = True
+    rag_adaptive_target_k: int = Field(default=3, ge=1, le=5)
+    rag_adaptive_max_k: int = Field(default=5, ge=1, le=10)
     rag_rrf_k: int = Field(default=60, ge=1, le=200)
     rag_chunk_target_tokens: int = Field(default=420, ge=100, le=1000)
     rag_chunk_overlap_tokens: int = Field(default=50, ge=0, le=200)
     rag_max_chunk_tokens: int = Field(default=650, ge=200, le=2000)
     rag_defer_ingestion_during_call: bool = True
+    rag_ack_enabled: bool = True
+    rag_ack_delay_seconds: float = Field(default=0.35, gt=0.0, le=3.0)
+    rag_ack_max_words: int = Field(default=8, ge=3, le=15)
+    rag_ack_cooldown_seconds: float = Field(default=8.0, ge=0.0, le=60.0)
 
     # Business tools configuration (Milestone 5)
     business_timezone: str = "Asia/Kolkata"
@@ -141,6 +190,7 @@ class Settings(BaseSettings):
     tool_max_calls_per_turn: int = Field(default=3, ge=1, le=6)
     tool_max_llm_passes_per_turn: int = Field(default=4, ge=2, le=8)
     tool_timeout_seconds: float = Field(default=6.0, gt=0.5, le=20.0)
+    tool_ack_delay_seconds: float = Field(default=0.9, gt=0.1, le=5.0)
     booking_confirmation_ttl_seconds: int = Field(default=120, ge=30, le=300)
 
     # Session history & observability (Milestone 6)
@@ -168,8 +218,16 @@ class Settings(BaseSettings):
 
     @field_validator(
         "deepgram_api_key",
+        "cloudflare_account_id",
+        "cloudflare_api_token",
         "groq_api_key",
         "gemini_api_key",
+        "llm_primary_provider",
+        "llm_primary_model",
+        "llm_fallback_1_provider",
+        "llm_fallback_1_model",
+        "llm_fallback_2_provider",
+        "llm_fallback_2_model",
         "supabase_url",
         "supabase_publishable_key",
         "supabase_secret_key",
@@ -230,6 +288,15 @@ class Settings(BaseSettings):
         return normalized in self.cors_origins
 
     @property
+    def is_cloudflare_configured(self) -> bool:
+        return bool(
+            self.cloudflare_account_id
+            and self.cloudflare_account_id.get_secret_value().strip()
+            and self.cloudflare_api_token
+            and self.cloudflare_api_token.get_secret_value().strip()
+        )
+
+    @property
     def is_gemini_configured(self) -> bool:
         return bool(self.gemini_api_key and self.gemini_api_key.get_secret_value().strip())
 
@@ -270,13 +337,105 @@ class Settings(BaseSettings):
             return None
         return f"{self.supabase_url}/auth/v1/.well-known/jwks.json"
 
+    def resolved_llm_chain(self) -> list[tuple[str, str]]:
+        """Return the ordered deduplicated ``(provider, model)`` fallback chain.
+
+        Preserves backward compatibility: when ``LLM_PRIMARY_PROVIDER`` is unset,
+        defaults to ``("groq", self.groq_model)``.
+        """
+        supported = {"cloudflare", "gemini", "groq"}
+        entries: list[tuple[str, str]] = []
+
+        primary_provider = (self.llm_primary_provider or "groq").strip().lower()
+        if primary_provider not in supported:
+            raise ValueError(f"Unsupported LLM_PRIMARY_PROVIDER: {primary_provider}")
+        if primary_provider == "cloudflare":
+            default_primary_model = "@cf/daily-co/phonellm-mini-alpha-2"
+        elif primary_provider == "groq":
+            default_primary_model = self.groq_model
+        else:
+            default_primary_model = "gemini-3.5-flash-lite"
+        primary_model = (self.llm_primary_model or default_primary_model).strip()
+        if not primary_model:
+            raise ValueError("LLM_PRIMARY_MODEL must not be empty.")
+        entries.append((primary_provider, primary_model))
+
+        if self.llm_fallback_enabled:
+            for idx, (raw_p, raw_m) in enumerate(
+                (
+                    (self.llm_fallback_1_provider, self.llm_fallback_1_model),
+                    (self.llm_fallback_2_provider, self.llm_fallback_2_model),
+                ),
+                start=1,
+            ):
+                if not raw_p and not raw_m:
+                    continue
+                if not raw_p or not raw_m:
+                    raise ValueError(
+                        f"Both LLM_FALLBACK_{idx}_PROVIDER and LLM_FALLBACK_{idx}_MODEL must be set."
+                    )
+                prov = raw_p.strip().lower()
+                if prov not in supported:
+                    raise ValueError(f"Unsupported LLM_FALLBACK_{idx}_PROVIDER: {prov}")
+                mod = raw_m.strip()
+                if not mod:
+                    raise ValueError(f"LLM_FALLBACK_{idx}_MODEL must not be empty.")
+                pair = (prov, mod)
+                if pair not in entries:
+                    entries.append(pair)
+        return entries
+
+    def _has_provider_key(self, provider: str) -> bool:
+        if provider == "cloudflare":
+            return self.is_cloudflare_configured
+        if provider == "gemini":
+            return bool(self.gemini_api_key and self.gemini_api_key.get_secret_value().strip())
+        if provider == "groq":
+            return bool(self.groq_api_key and self.groq_api_key.get_secret_value().strip())
+        return False
+
+    @field_validator("stt_primary_provider", "stt_fallback_provider", mode="before")
+    @classmethod
+    def _normalize_stt_provider(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("gemini_stt_mode", mode="before")
+    @classmethod
+    def _normalize_gemini_stt_mode(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("deepgram_tts_speed", mode="before")
+    @classmethod
+    def _empty_speed_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
     def validate_provider_credentials(self) -> None:
         """Raise ValueError naming any missing required provider credentials."""
         missing: list[str] = []
         if not self.deepgram_api_key or not self.deepgram_api_key.get_secret_value().strip():
             missing.append("DEEPGRAM_API_KEY")
-        if not self.groq_api_key or not self.groq_api_key.get_secret_value().strip():
-            missing.append("GROQ_API_KEY")
+        if (
+            self.stt_primary_provider == "gemini"
+            and not self.stt_fallback_enabled
+            and not self.is_gemini_configured
+        ):
+            missing.append("GEMINI_API_KEY")
+        chain = self.resolved_llm_chain()
+        configured_llm = [p for p, _ in chain if self._has_provider_key(p)]
+        if not configured_llm:
+            needed_keys: set[str] = set()
+            for p, _ in chain:
+                if p == "cloudflare":
+                    needed_keys.add("CLOUDFLARE_ACCOUNT_ID+CLOUDFLARE_API_TOKEN")
+                else:
+                    needed_keys.add(f"{p.upper()}_API_KEY")
+            missing.append(" or ".join(sorted(needed_keys)))
         if missing:
             raise ValueError(
                 f"Missing required provider credentials: {', '.join(missing)}"

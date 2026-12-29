@@ -48,6 +48,7 @@ async def search_properties(
     agent_id: uuid.UUID,
     args: SearchPropertiesInput,
     memory: SessionToolMemory,
+    set_identity: bool = True,
 ) -> dict[str, Any]:
     """Search authorized live property listings with exact integer INR filters."""
     bedrooms = parse_bedrooms(args.bedrooms)
@@ -62,7 +63,8 @@ async def search_properties(
             "summary": "Invalid budget range",
         }
 
-    await set_transaction_identity_and_agent(session, user_id, agent_id)
+    if set_identity:
+        await set_transaction_identity_and_agent(session, user_id, agent_id)
 
     stmt = select(Property).where(
         Property.organization_id == organization_id,
@@ -124,9 +126,17 @@ async def search_properties(
 
     memory.set_recent_properties(offered)
     count = len(summaries)
+    spoken_options = " ".join(
+        f"{p['option']}. {p['title']} in {p['location']} at {p['price_spoken']}"
+        for p in summaries
+    )
     return {
         "status": "found",
         "properties": summaries,
+        "spoken_options": f"{spoken_options}." if spoken_options else "",
+        "presentation_instruction": (
+            f"Present these properties in this exact numbered order: {spoken_options}."
+        ),
         "summary": f"{count} matching {'property' if count == 1 else 'properties'}",
     }
 
@@ -139,21 +149,28 @@ async def _resolve_property_row(
     agent_id: uuid.UUID,
     args: PropertyReferenceInput,
     memory: SessionToolMemory,
+    set_identity: bool = True,
 ) -> tuple[Property | None, str | None]:
     listing_ref: str | None = None
     if args.listing_reference and args.listing_reference.strip():
         listing_ref = args.listing_reference.strip().upper()
     elif args.result_option is not None:
-        matched = memory.resolve_property_option(args.result_option)
-        if matched is None:
-            return None, "property_option_not_found"
+        if memory.presented_properties and not memory.property_presentation_complete:
+            matched = memory.resolve_property_option(args.result_option)
+            if matched is None:
+                return None, "property_option_ambiguous"
+        else:
+            matched = memory.resolve_property_option(args.result_option)
+            if matched is None:
+                return None, "property_option_not_found"
         listing_ref = matched.listing_reference
     elif len(memory.recent_properties) == 1:
         listing_ref = memory.recent_properties[0].listing_reference
     else:
         return None, "property_reference_required"
 
-    await set_transaction_identity_and_agent(session, user_id, agent_id)
+    if set_identity:
+        await set_transaction_identity_and_agent(session, user_id, agent_id)
     prop = (
         await session.execute(
             select(Property).where(
@@ -176,6 +193,7 @@ async def get_property_details(
     agent_id: uuid.UUID,
     args: PropertyReferenceInput,
     memory: SessionToolMemory,
+    set_identity: bool = True,
 ) -> dict[str, Any]:
     """Fetch complete live details for one authorized property listing."""
     prop, err = await _resolve_property_row(
@@ -185,6 +203,7 @@ async def get_property_details(
         agent_id=agent_id,
         args=args,
         memory=memory,
+        set_identity=set_identity,
     )
     if err or prop is None:
         return {
@@ -212,6 +231,7 @@ async def check_property_availability(
     agent_id: uuid.UUID,
     args: PropertyReferenceInput,
     memory: SessionToolMemory,
+    set_identity: bool = True,
 ) -> dict[str, Any]:
     """Query the latest database availability status for one authorized property."""
     prop, err = await _resolve_property_row(
@@ -221,6 +241,7 @@ async def check_property_availability(
         agent_id=agent_id,
         args=args,
         memory=memory,
+        set_identity=set_identity,
     )
     if err or prop is None:
         return {

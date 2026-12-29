@@ -397,6 +397,13 @@ class Appointment(Base):
             unique=True,
             postgresql_where=text("status = 'confirmed'"),
         ),
+        Index(
+            "uq_appointments_agent_cancel_idempotency",
+            "agent_id",
+            "cancellation_idempotency_key",
+            unique=True,
+            postgresql_where=text("cancellation_idempotency_key IS NOT NULL"),
+        ),
         CheckConstraint(
             "status IN ('confirmed', 'cancelled', 'completed')",
             name="status_valid",
@@ -435,6 +442,16 @@ class Appointment(Base):
     )
     idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
     request_fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
+    cancelled_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cancelled_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    cancelled_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), nullable=True
+    )
+    cancellation_idempotency_key: Mapped[str | None] = mapped_column(
+        Text, nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

@@ -18,10 +18,13 @@ from app.db.session import normalize_asyncpg_url, set_transaction_identity
 
 _RLS_URL = os.getenv("RLS_TEST_DATABASE_URL", "").strip()
 
-pytestmark = pytest.mark.skipif(
-    not _RLS_URL,
-    reason="RLS_TEST_DATABASE_URL not set (run against disposable PostgreSQL container).",
-)
+pytestmark = [
+    pytest.mark.postgres,
+    pytest.mark.skipif(
+        not _RLS_URL,
+        reason="RLS_TEST_DATABASE_URL not set (run against disposable PostgreSQL container).",
+    ),
+]
 
 
 async def test_rls_cross_tenant_isolation_and_pool_reuse() -> None:

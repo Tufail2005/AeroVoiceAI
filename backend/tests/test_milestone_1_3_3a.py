@@ -176,6 +176,8 @@ async def test_playback_completed_ack_deserialization_and_idempotency() -> None:
 
     metrics = SessionMetrics(session_id="sess-ack")
     g1 = metrics.start_turn()
+    metrics.mark_tts_first_audio(g1.generation_id, num_bytes=960)
+    metrics.record_audio_send_succeeded(g1.generation_id, 960)
     metrics.mark_server_tx_completed(g1.generation_id)
     assert metrics.acknowledge_browser_playback_completed(g1.generation_id) is True
     assert g1.state == "completed"

@@ -661,7 +661,10 @@ async def test_ws_rejects_when_ingestion_active() -> None:
     from app.main import create_app
 
     cfg = Settings(
+        _env_file=None,
         app_env="test",
+        deepgram_api_key="test-dg",
+        groq_api_key="test-groq",
         supabase_url="https://example.supabase.co",
         supabase_jwt_secret="super-secret-jwt-key-for-testing-only-32chars",
     )

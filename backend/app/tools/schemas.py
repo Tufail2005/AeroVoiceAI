@@ -134,7 +134,7 @@ def parse_ordinal_reference(raw: str | int | None) -> int | None:
 def resolve_local_date(
     raw: str,
     *,
-    tz: ZoneInfo,
+    tz: tzinfo,
     now: datetime | None = None,
 ) -> tuple[date | None, str | None]:
     """Deterministically resolve a spoken or ISO date in ``tz``.
@@ -156,10 +156,19 @@ def resolve_local_date(
     if not text:
         return today, None
 
-    if text in ("today", "tonight", "now"):
+    if text in ("today", "tonight", "now", "this"):
         return today, None
     if "tomorrow" in text:
         return today + timedelta(days=1), None
+
+    # Strip leading weekday name when accompanied by an explicit date
+    # (e.g., "Tuesday, December 29" or "Wednesday 30 December 2026").
+    stripped_wd = re.sub(
+        r"^(?:monday|mon|tuesday|tue|tues|wednesday|wed|thursday|thu|thur|thurs|friday|fri|saturday|sat|sunday|sun)[,\s]+",
+        "",
+        text,
+    ).strip()
+    parse_candidates = [text] if stripped_wd == text else [stripped_wd, text]
 
     # ISO YYYY-MM-DD
     iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", text)
@@ -172,36 +181,34 @@ def resolve_local_date(
             return None, "past_date"
         return parsed, None
 
+    # "28 December" / "December 28" / "28 Dec" / "Tuesday, December 29"
+    for cand_text in parse_candidates:
+        cleaned = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", cand_text).replace(",", " ")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        for fmt in ("%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y", "%d %B", "%d %b", "%B %d", "%b %d"):
+            try:
+                parsed_dt = datetime.strptime(cleaned, fmt)
+                if "%Y" not in fmt:
+                    candidate = parsed_dt.date().replace(year=today.year)
+                    if candidate < today:
+                        candidate = candidate.replace(year=today.year + 1)
+                    return candidate, None
+                candidate = parsed_dt.date()
+                if candidate < today:
+                    return None, "past_date"
+                return candidate, None
+            except ValueError:
+                continue
+
     # "next monday" / "this friday" / bare weekday
     for word, target_wd in _WEEKDAYS.items():
         if re.search(rf"\b{word}\b", text):
             delta = (target_wd - today.weekday()) % 7
             if "next" in text and delta == 0:
                 delta = 7
-            elif "next" in text and delta < 7:
-                # In common English, "next <weekday>" jumps to the upcoming occurrence
-                # (or next week if it's already tomorrow? Keep deterministic: next occurrence >= 1 day).
-                pass
             if delta == 0 and ("this" not in text and "today" not in text):
                 delta = 7
             return today + timedelta(days=delta), None
-
-    # "28 December" / "December 28" / "28 Dec"
-    for fmt in ("%d %B %Y", "%d %b %Y", "%B %d %Y", "%b %d %Y", "%d %B", "%d %b", "%B %d", "%b %d"):
-        try:
-            cleaned = re.sub(r"(\d+)(st|nd|rd|th)\b", r"\1", text)
-            parsed_dt = datetime.strptime(cleaned, fmt)
-            if "%Y" not in fmt:
-                candidate = parsed_dt.date().replace(year=today.year)
-                if candidate < today:
-                    candidate = candidate.replace(year=today.year + 1)
-                return candidate, None
-            candidate = parsed_dt.date()
-            if candidate < today:
-                return None, "past_date"
-            return candidate, None
-        except ValueError:
-            continue
 
     return None, "invalid_date"
 
@@ -329,6 +336,7 @@ class CheckAppointmentAvailabilityInput(BaseModel):
     period: Literal["morning", "afternoon", "evening", "any"] = "any"
     preferred_time: str | None = Field(default=None, max_length=40)
     provider_name: str | None = Field(default=None, max_length=120)
+    search_days: int = Field(default=1, ge=1, le=7)
 
 
 class PrepareAppointmentBookingInput(BaseModel):
@@ -340,6 +348,18 @@ class PrepareAppointmentBookingInput(BaseModel):
     service_name: str | None = Field(default=None, max_length=120)
     customer_name: str | None = Field(default=None, max_length=120)
     customer_phone: str | None = Field(default=None, max_length=32)
+
+
+class CancelAppointmentInput(BaseModel):
+    """LLM-callable input to *prepare* cancellation of a session-authorized booking.
+
+    Never accepts confirmation flags or arbitrary appointment IDs as execution authority.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    booking_reference: str | None = Field(default=None, max_length=40)
+    reason: str | None = Field(default=None, max_length=200)
 
 
 class SearchPropertiesInput(BaseModel):

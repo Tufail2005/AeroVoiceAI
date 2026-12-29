@@ -15,10 +15,28 @@ DEFAULT_VOICE_ID = "aura-asteria-en"
 
 ALLOWED_VOICES: tuple[VoiceOption, ...] = (
     VoiceOption(
+        voice_id="aura-2-vesta-en",
+        display_name="Vesta (Aura-2)",
+        language="en",
+        description="Natural, clear Aura-2 English female voice.",
+    ),
+    VoiceOption(
+        voice_id="aura-2-andromeda-en",
+        display_name="Andromeda (Aura-2)",
+        language="en",
+        description="Warm, casual Aura-2 English female voice for customer support.",
+    ),
+    VoiceOption(
+        voice_id="aura-2-thalia-en",
+        display_name="Thalia (Aura-2)",
+        language="en",
+        description="Expressive, balanced Aura-2 English female voice.",
+    ),
+    VoiceOption(
         voice_id="aura-asteria-en",
         display_name="Asteria",
         language="en",
-        description="Warm, clear American English female voice (default).",
+        description="Warm, clear American English female voice (legacy default).",
     ),
     VoiceOption(
         voice_id="aura-luna-en",

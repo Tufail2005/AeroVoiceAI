@@ -144,6 +144,14 @@ export interface SessionReadyEvent {
   agent_id?: string;
   agent_name?: string;
   voice_id?: string;
+  max_duration_seconds?: number;
+  session_expires_at_ms?: number;
+}
+
+export interface SessionDurationWarningEvent {
+  type: "session_duration_warning";
+  session_id: string;
+  remaining_seconds: number;
 }
 
 export interface TranscriptEvent {
@@ -195,6 +203,20 @@ export interface PlaybackResumeEvent {
   generation_id?: number;
   candidate_id?: number;
   reason?: string;
+}
+
+export interface ProviderStatusEvent {
+  type: "provider_status";
+  session_id: string;
+  component?: "llm" | "stt";
+  turn_id?: number;
+  generation_id?: number;
+  provider: string;
+  model: string;
+  status: "active" | "fallback" | "unavailable";
+  fallback_active: boolean;
+  reason?: string | null;
+  recoverable?: boolean;
 }
 
 export interface ServerErrorEvent {
@@ -253,6 +275,7 @@ export interface ToolExecutionEvent {
   confirmation_state?: string;
   confirmation?: {
     confirmation_id?: string;
+    action_type?: string;
     service_name?: string;
     provider_name?: string;
     local_date?: string;
@@ -278,6 +301,8 @@ export type ServerEvent =
   | InterruptionEvent
   | KnowledgeSourcesEvent
   | ToolExecutionEvent
+  | ProviderStatusEvent
+  | SessionDurationWarningEvent
   | ServerErrorEvent
   | SessionEndEvent;
 
@@ -404,6 +429,23 @@ export function parseServerEvent(raw: string): ServerEvent | null {
           typeof parsed.agent_name === "string" ? parsed.agent_name : undefined,
         voice_id:
           typeof parsed.voice_id === "string" ? parsed.voice_id : undefined,
+        max_duration_seconds:
+          typeof parsed.max_duration_seconds === "number"
+            ? parsed.max_duration_seconds
+            : undefined,
+        session_expires_at_ms:
+          typeof parsed.session_expires_at_ms === "number"
+            ? parsed.session_expires_at_ms
+            : undefined,
+      };
+    case "session_duration_warning":
+      return {
+        type: "session_duration_warning",
+        session_id: parsed.session_id,
+        remaining_seconds:
+          typeof parsed.remaining_seconds === "number"
+            ? parsed.remaining_seconds
+            : 30,
       };
     case "transcript": {
       if (
@@ -565,6 +607,10 @@ export function parseServerEvent(raw: string): ServerEvent | null {
                 typeof rawCfm.confirmation_id === "string"
                   ? rawCfm.confirmation_id
                   : undefined,
+              action_type:
+                typeof rawCfm.action_type === "string"
+                  ? rawCfm.action_type
+                  : undefined,
               service_name:
                 typeof rawCfm.service_name === "string"
                   ? rawCfm.service_name
@@ -587,6 +633,27 @@ export function parseServerEvent(raw: string): ServerEvent | null {
                   : null,
             }
           : undefined,
+      };
+    }
+    case "provider_status": {
+      if (typeof parsed.provider !== "string" || typeof parsed.model !== "string") {
+        return null;
+      }
+      const rawStatus = parsed.status;
+      if (rawStatus !== "active" && rawStatus !== "fallback" && rawStatus !== "unavailable") {
+        return null;
+      }
+      return {
+        type: "provider_status",
+        session_id: parsed.session_id,
+        turn_id: turnId,
+        generation_id: generationId,
+        provider: parsed.provider,
+        model: parsed.model,
+        status: rawStatus,
+        fallback_active: Boolean(parsed.fallback_active),
+        reason: typeof parsed.reason === "string" ? parsed.reason : null,
+        recoverable: typeof parsed.recoverable === "boolean" ? parsed.recoverable : undefined,
       };
     }
     case "error": {
@@ -733,32 +800,69 @@ export function applyToolExecutionEvent(
   return { ...prev, [genId]: [...existing, event] };
 }
 
-/** Mark an active assistant transcript entry as interrupted so late deltas cannot mutate it. */
+/** Mark an active assistant transcript entry as interrupted (or remove if unsent/superseded). */
 export function markTranscriptInterrupted(
   entries: TranscriptEntry[],
   sessionId: string,
   generationId?: number,
+  reason?: string,
 ): TranscriptEntry[] {
   let changed = false;
-  const updated = entries.map((entry) => {
+  const updated: TranscriptEntry[] = [];
+  for (const entry of entries) {
     if (entry.sessionId !== sessionId || entry.role !== "assistant") {
-      return entry;
+      updated.push(entry);
+      continue;
     }
     const matches =
       generationId !== undefined
         ? entry.generationId === generationId
         : !entry.isFinal;
     if (!matches || entry.isInterrupted) {
-      return entry;
+      updated.push(entry);
+      continue;
     }
     changed = true;
-    return {
+    // Superseded unsent interim acknowledgements should disappear rather than staying live.
+    if (reason === "superseded" && !entry.isFinal) {
+      continue;
+    }
+    updated.push({
       ...entry,
       isFinal: true,
       isInterrupted: true,
-    };
-  });
+    });
+  }
   return changed ? updated : entries;
+}
+
+/** Return the next provider status only when it belongs to the active session and is not stale. */
+export function applyProviderStatusEvent(
+  prev: ProviderStatusEvent | null,
+  event: ProviderStatusEvent,
+  activeSessionId: string | null,
+): ProviderStatusEvent | null {
+  if (!activeSessionId || event.session_id !== activeSessionId) {
+    return prev;
+  }
+  if (
+    prev &&
+    prev.component !== undefined &&
+    event.component !== undefined &&
+    prev.component !== event.component
+  ) {
+    return prev;
+  }
+  if (
+    prev &&
+    prev.session_id === event.session_id &&
+    typeof prev.generation_id === "number" &&
+    typeof event.generation_id === "number" &&
+    event.generation_id < prev.generation_id
+  ) {
+    return prev;
+  }
+  return event;
 }
 
 /** Map backend error codes to safe, actionable user-facing messages. */

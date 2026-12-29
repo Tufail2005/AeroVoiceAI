@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.0",
+  "description": "Milestone 7.4.1 quick 20-utterance human microphone evaluation set (Indian-English). Personal names are strictly evaluation-only and excluded from production vocabulary.",
+  "audio_format": {
+    "sample_rate": 16000,
+    "channels": 1,
+    "sample_width_bytes": 2,
+    "encoding": "linear16_le"
+  },
+  "cases": [
+    {"id": "q_01", "index": 1, "category": "greeting_agent_name", "source": "human_mic", "reference": "Hello Sarah, how are you doing today?", "entities": ["Sarah"]},
+    {"id": "q_02", "index": 2, "category": "indian_personal_names", "source": "human_mic", "reference": "My name is Tufail Ahmed.", "personal_names": ["Tufail", "Ahmed"], "is_held_out_name": true},
+    {"id": "q_03", "index": 3, "category": "indian_personal_names", "source": "human_mic", "reference": "You can call me Tufail.", "personal_names": ["Tufail"], "is_held_out_name": true},
+    {"id": "q_04", "index": 4, "category": "third_party_patient_names", "source": "human_mic", "reference": "My friend Ashish is experiencing tooth pain.", "personal_names": ["Ashish"], "entities": ["tooth pain"], "is_held_out_name": true},
+    {"id": "q_05", "index": 5, "category": "dental_terminology", "source": "human_mic", "reference": "Ashish has a cavity in his tooth.", "personal_names": ["Ashish"], "entities": ["cavity"], "is_held_out_name": true},
+    {"id": "q_06", "index": 6, "category": "third_party_patient_names", "source": "human_mic", "reference": "Book the appointment for Ashish, not for me.", "personal_names": ["Ashish"], "entities": ["appointment"], "is_held_out_name": true, "is_negation": true, "expected_intent": "change_details"},
+    {"id": "q_07", "index": 7, "category": "spelled_names", "source": "human_mic", "reference": "My name is spelled T U F A I L.", "personal_names": ["Tufail"], "is_held_out_name": true},
+    {"id": "q_08", "index": 8, "category": "spelled_names", "source": "human_mic", "reference": "His name is spelled A S H I S H.", "personal_names": ["Ashish"], "is_held_out_name": true},
+    {"id": "q_09", "index": 9, "category": "indian_cities_and_localities", "source": "human_mic", "reference": "I live in Guwahati, Assam.", "entities": ["Guwahati", "Assam"]},
+    {"id": "q_10", "index": 10, "category": "dental_terminology", "source": "human_mic", "reference": "How much does a root canal treatment cost?", "entities": ["root canal"]},
+    {"id": "q_11", "index": 11, "category": "dental_terminology", "source": "human_mic", "reference": "Does that include the dental crown?", "entities": ["dental crown"]},
+    {"id": "q_12", "index": 12, "category": "dates_and_times", "source": "human_mic", "reference": "Do you have any appointments tomorrow?", "dates": ["tomorrow"], "entities": ["appointments"]},
+    {"id": "q_13", "index": 13, "category": "dates_and_times", "source": "human_mic", "reference": "I would prefer the four thirty appointment.", "times": ["4:30"], "entities": ["appointment"]},
+    {"id": "q_14", "index": 14, "category": "corrections", "source": "human_mic", "reference": "Actually, make that two fifteen in the afternoon.", "times": ["2:15 pm"], "expected_intent": "change_details"},
+    {"id": "q_15", "index": 15, "category": "short_confirmations", "source": "human_mic", "reference": "Yes, go ahead.", "expected_intent": "confirm"},
+    {"id": "q_16", "index": 16, "category": "corrections", "source": "human_mic", "reference": "Yes, but change the patient's name.", "expected_intent": "change_details"},
+    {"id": "q_17", "index": 17, "category": "negations", "source": "human_mic", "reference": "No, I don't want to confirm the booking.", "expected_intent": "decline", "is_negation": true},
+    {"id": "q_18", "index": 18, "category": "real_estate_terminology", "source": "human_mic", "reference": "Show me a two BHK apartment in Guwahati.", "entities": ["2 BHK", "apartment", "Guwahati"]},
+    {"id": "q_19", "index": 19, "category": "currency_and_lakh", "source": "human_mic", "reference": "My budget is seventy-five lakh rupees.", "currencies": ["75 lakh"], "entities": ["lakh", "rupees"]},
+    {"id": "q_20", "index": 20, "category": "call_termination", "source": "human_mic", "reference": "Please end this conversation."}
+  ]
+}

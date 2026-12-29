@@ -22,10 +22,13 @@ from app.db.session import DatabaseManager, set_transaction_identity
 from app.main import create_app
 from app.voice.telemetry import SessionTelemetryCollector
 
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RUN_LIVE_SUPABASE_TESTS") != "1",
-    reason="Opt-in live Supabase M6 test (set RUN_LIVE_SUPABASE_TESTS=1).",
-)
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        os.environ.get("RUN_LIVE_SUPABASE_TESTS") != "1",
+        reason="Opt-in live Supabase M6 test (set RUN_LIVE_SUPABASE_TESTS=1).",
+    ),
+]
 
 _M6_TABLES = (
     "voice_sessions",

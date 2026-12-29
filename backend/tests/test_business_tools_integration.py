@@ -1,12 +1,21 @@
 """Real PostgreSQL integration tests for Milestone 5 business tools, RLS, and concurrency."""
 
 import asyncio
+import os
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
+
+pytestmark = [
+    pytest.mark.live,
+    pytest.mark.skipif(
+        os.getenv("RUN_LIVE_SUPABASE_TESTS") != "1",
+        reason="Opt-in live Supabase M5 integration test (set RUN_LIVE_SUPABASE_TESTS=1).",
+    ),
+]
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import DBAPIError
 

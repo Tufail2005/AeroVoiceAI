@@ -145,6 +145,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 final_k=cfg.rag_final_k,
                 rrf_k=cfg.rag_rrf_k,
                 timeout_seconds=cfg.rag_retrieval_timeout_seconds,
+                adaptive_context_enabled=cfg.rag_adaptive_context_enabled,
+                adaptive_target_k=cfg.rag_adaptive_target_k,
+                adaptive_max_k=cfg.rag_adaptive_max_k,
             )
             if cfg.rag_enabled
             else None

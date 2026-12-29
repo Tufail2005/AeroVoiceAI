@@ -671,119 +671,139 @@ class SessionTelemetryCollector:
                                 .values(**update_vals)
                             )
 
+                    # Batch upserts per table (deduplicating by conflict key, keeping latest)
+                    # to collapse N sequential SQL round trips into at most 5 statements.
+                    by_kind: dict[str, dict[Any, dict[str, Any]]] = {
+                        "turn": {},
+                        "generation": {},
+                        "retrieval": {},
+                        "tool": {},
+                        "interruption": {},
+                    }
                     for ev in events:
                         if ev.kind == "turn":
-                            stmt = pg_insert(VoiceTurn).values(**ev.payload)
-                            stmt = stmt.on_conflict_do_update(
-                                constraint="uq_voice_turns_session_turn",
-                                set_={
-                                    "status": stmt.excluded.status,
-                                    "resolution_reason": stmt.excluded.resolution_reason,
-                                    "transcript_text": text(
-                                        "COALESCE(EXCLUDED.transcript_text, voice_turns.transcript_text)"
-                                    ),
-                                    "timing_metrics": stmt.excluded.timing_metrics,
-                                    "updated_at": stmt.excluded.updated_at,
-                                },
-                            )
-                            await db_sess.execute(stmt)
+                            by_kind["turn"][ev.payload["turn_id"]] = ev.payload
                         elif ev.kind == "generation":
-                            stmt = pg_insert(VoiceGeneration).values(**ev.payload)
-                            stmt = stmt.on_conflict_do_update(
-                                constraint="uq_voice_generations_session_gen",
-                                set_={
-                                    "turn_id": text("COALESCE(EXCLUDED.turn_id, voice_generations.turn_id)"),
-                                    "turn_category": stmt.excluded.turn_category,
-                                    "response_text": text(
-                                        "COALESCE(EXCLUDED.response_text, voice_generations.response_text)"
-                                    ),
-                                    "completion_status": stmt.excluded.completion_status,
-                                    "interruption_reason": text(
-                                        "COALESCE(EXCLUDED.interruption_reason, voice_generations.interruption_reason)"
-                                    ),
-                                    "started_at": text(
-                                        "COALESCE(voice_generations.started_at, EXCLUDED.started_at)"
-                                    ),
-                                    "completed_at": text(
-                                        "COALESCE(EXCLUDED.completed_at, voice_generations.completed_at)"
-                                    ),
-                                    "server_tx_status": stmt.excluded.server_tx_status,
-                                    "browser_playback_status": stmt.excluded.browser_playback_status,
-                                    "latency_metrics": stmt.excluded.latency_metrics,
-                                    "updated_at": stmt.excluded.updated_at,
-                                },
-                            )
-                            await db_sess.execute(stmt)
+                            by_kind["generation"][ev.payload["generation_id"]] = ev.payload
                         elif ev.kind == "retrieval":
-                            stmt = pg_insert(VoiceRetrievalEvent).values(**ev.payload)
-                            stmt = stmt.on_conflict_do_update(
-                                constraint="uq_voice_retrieval_session_key",
-                                set_={
-                                    "status": stmt.excluded.status,
-                                    "evidence_status": stmt.excluded.evidence_status,
-                                    "embedding_ms": stmt.excluded.embedding_ms,
-                                    "vector_search_ms": stmt.excluded.vector_search_ms,
-                                    "fts_search_ms": stmt.excluded.fts_search_ms,
-                                    "fusion_ms": stmt.excluded.fusion_ms,
-                                    "total_ms": stmt.excluded.total_ms,
-                                    "cancel_to_cleanup_ms": stmt.excluded.cancel_to_cleanup_ms,
-                                    "candidate_count": stmt.excluded.candidate_count,
-                                    "selected_count": stmt.excluded.selected_count,
-                                    "sources": stmt.excluded.sources,
-                                    "reason": stmt.excluded.reason,
-                                },
-                            )
-                            await db_sess.execute(stmt)
+                            by_kind["retrieval"][ev.payload["event_key"]] = ev.payload
                         elif ev.kind == "tool":
-                            stmt = pg_insert(VoiceToolEvent).values(**ev.payload)
-                            stmt = stmt.on_conflict_do_update(
-                                constraint="uq_voice_tool_events_session_exec",
-                                set_={
-                                    "execution_status": stmt.excluded.execution_status,
-                                    "confirmation_status": text(
-                                        "COALESCE(EXCLUDED.confirmation_status, voice_tool_events.confirmation_status)"
-                                    ),
-                                    "booking_reference": text(
-                                        "COALESCE(EXCLUDED.booking_reference, voice_tool_events.booking_reference)"
-                                    ),
-                                    "auth_duration_ms": text(
-                                        "COALESCE(EXCLUDED.auth_duration_ms, voice_tool_events.auth_duration_ms)"
-                                    ),
-                                    "execution_duration_ms": text(
-                                        "COALESCE(EXCLUDED.execution_duration_ms, voice_tool_events.execution_duration_ms)"
-                                    ),
-                                    "sanitized_summary": text(
-                                        "COALESCE(EXCLUDED.sanitized_summary, voice_tool_events.sanitized_summary)"
-                                    ),
-                                    "error_code": stmt.excluded.error_code,
-                                    "completed_at": stmt.excluded.completed_at,
-                                },
-                            )
-                            await db_sess.execute(stmt)
+                            by_kind["tool"][ev.payload["execution_id"]] = ev.payload
                         elif ev.kind == "interruption":
-                            stmt = pg_insert(VoiceInterruptionEvent).values(**ev.payload)
-                            stmt = stmt.on_conflict_do_update(
-                                constraint="uq_voice_interruptions_session_cand",
-                                set_={
-                                    "decision": stmt.excluded.decision,
-                                    "reason": stmt.excluded.reason,
-                                    "onset_at": text(
-                                        "COALESCE(voice_interruption_events.onset_at, EXCLUDED.onset_at)"
-                                    ),
-                                    "pause_requested": stmt.excluded.pause_requested,
-                                    "pause_acknowledged": stmt.excluded.pause_acknowledged,
-                                    "resume_requested": stmt.excluded.resume_requested,
-                                    "resume_acknowledged": stmt.excluded.resume_acknowledged,
-                                    "cancellation_requested": stmt.excluded.cancellation_requested,
-                                    "playback_cleared": stmt.excluded.playback_cleared,
-                                    "candidate_duration_ms": stmt.excluded.candidate_duration_ms,
-                                    "cancellation_latency_ms": stmt.excluded.cancellation_latency_ms,
-                                    "recovery_latency_ms": stmt.excluded.recovery_latency_ms,
-                                    "pause_to_resume_ms": stmt.excluded.pause_to_resume_ms,
-                                    "metadata": stmt.excluded["metadata"],
-                                },
-                            )
-                            await db_sess.execute(stmt)
+                            by_kind["interruption"][ev.payload["candidate_id"]] = ev.payload
+
+                    if by_kind["turn"]:
+                        stmt = pg_insert(VoiceTurn).values(list(by_kind["turn"].values()))
+                        stmt = stmt.on_conflict_do_update(
+                            constraint="uq_voice_turns_session_turn",
+                            set_={
+                                "status": stmt.excluded.status,
+                                "resolution_reason": stmt.excluded.resolution_reason,
+                                "transcript_text": text(
+                                    "COALESCE(EXCLUDED.transcript_text, voice_turns.transcript_text)"
+                                ),
+                                "timing_metrics": stmt.excluded.timing_metrics,
+                                "updated_at": stmt.excluded.updated_at,
+                            },
+                        )
+                        await db_sess.execute(stmt)
+                    if by_kind["generation"]:
+                        stmt = pg_insert(VoiceGeneration).values(list(by_kind["generation"].values()))
+                        stmt = stmt.on_conflict_do_update(
+                            constraint="uq_voice_generations_session_gen",
+                            set_={
+                                "turn_id": text("COALESCE(EXCLUDED.turn_id, voice_generations.turn_id)"),
+                                "turn_category": stmt.excluded.turn_category,
+                                "response_text": text(
+                                    "COALESCE(EXCLUDED.response_text, voice_generations.response_text)"
+                                ),
+                                "completion_status": stmt.excluded.completion_status,
+                                "interruption_reason": text(
+                                    "COALESCE(EXCLUDED.interruption_reason, voice_generations.interruption_reason)"
+                                ),
+                                "started_at": text(
+                                    "COALESCE(voice_generations.started_at, EXCLUDED.started_at)"
+                                ),
+                                "completed_at": text(
+                                    "COALESCE(EXCLUDED.completed_at, voice_generations.completed_at)"
+                                ),
+                                "server_tx_status": stmt.excluded.server_tx_status,
+                                "browser_playback_status": stmt.excluded.browser_playback_status,
+                                "latency_metrics": stmt.excluded.latency_metrics,
+                                "updated_at": stmt.excluded.updated_at,
+                            },
+                        )
+                        await db_sess.execute(stmt)
+                    if by_kind["retrieval"]:
+                        stmt = pg_insert(VoiceRetrievalEvent).values(list(by_kind["retrieval"].values()))
+                        stmt = stmt.on_conflict_do_update(
+                            constraint="uq_voice_retrieval_session_key",
+                            set_={
+                                "status": stmt.excluded.status,
+                                "evidence_status": stmt.excluded.evidence_status,
+                                "embedding_ms": stmt.excluded.embedding_ms,
+                                "vector_search_ms": stmt.excluded.vector_search_ms,
+                                "fts_search_ms": stmt.excluded.fts_search_ms,
+                                "fusion_ms": stmt.excluded.fusion_ms,
+                                "total_ms": stmt.excluded.total_ms,
+                                "cancel_to_cleanup_ms": stmt.excluded.cancel_to_cleanup_ms,
+                                "candidate_count": stmt.excluded.candidate_count,
+                                "selected_count": stmt.excluded.selected_count,
+                                "sources": stmt.excluded.sources,
+                                "reason": stmt.excluded.reason,
+                            },
+                        )
+                        await db_sess.execute(stmt)
+                    if by_kind["tool"]:
+                        stmt = pg_insert(VoiceToolEvent).values(list(by_kind["tool"].values()))
+                        stmt = stmt.on_conflict_do_update(
+                            constraint="uq_voice_tool_events_session_exec",
+                            set_={
+                                "execution_status": stmt.excluded.execution_status,
+                                "confirmation_status": text(
+                                    "COALESCE(EXCLUDED.confirmation_status, voice_tool_events.confirmation_status)"
+                                ),
+                                "booking_reference": text(
+                                    "COALESCE(EXCLUDED.booking_reference, voice_tool_events.booking_reference)"
+                                ),
+                                "auth_duration_ms": text(
+                                    "COALESCE(EXCLUDED.auth_duration_ms, voice_tool_events.auth_duration_ms)"
+                                ),
+                                "execution_duration_ms": text(
+                                    "COALESCE(EXCLUDED.execution_duration_ms, voice_tool_events.execution_duration_ms)"
+                                ),
+                                "sanitized_summary": text(
+                                    "COALESCE(EXCLUDED.sanitized_summary, voice_tool_events.sanitized_summary)"
+                                ),
+                                "error_code": stmt.excluded.error_code,
+                                "completed_at": stmt.excluded.completed_at,
+                            },
+                        )
+                        await db_sess.execute(stmt)
+                    if by_kind["interruption"]:
+                        stmt = pg_insert(VoiceInterruptionEvent).values(list(by_kind["interruption"].values()))
+                        stmt = stmt.on_conflict_do_update(
+                            constraint="uq_voice_interruptions_session_cand",
+                            set_={
+                                "decision": stmt.excluded.decision,
+                                "reason": stmt.excluded.reason,
+                                "onset_at": text(
+                                    "COALESCE(voice_interruption_events.onset_at, EXCLUDED.onset_at)"
+                                ),
+                                "pause_requested": stmt.excluded.pause_requested,
+                                "pause_acknowledged": stmt.excluded.pause_acknowledged,
+                                "resume_requested": stmt.excluded.resume_requested,
+                                "resume_acknowledged": stmt.excluded.resume_acknowledged,
+                                "cancellation_requested": stmt.excluded.cancellation_requested,
+                                "playback_cleared": stmt.excluded.playback_cleared,
+                                "candidate_duration_ms": stmt.excluded.candidate_duration_ms,
+                                "cancellation_latency_ms": stmt.excluded.cancellation_latency_ms,
+                                "recovery_latency_ms": stmt.excluded.recovery_latency_ms,
+                                "pause_to_resume_ms": stmt.excluded.pause_to_resume_ms,
+                                "metadata": stmt.excluded["metadata"],
+                            },
+                        )
+                        await db_sess.execute(stmt)
 
     async def flush_once(self) -> bool:
         """Persist at most one bounded batch with retry protection."""

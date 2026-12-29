@@ -443,6 +443,7 @@ async def test_tts_context_claims_pending_generation_after_llm_finishes() -> Non
         for f in pushed
         if hasattr(f, "message")
     )
+    metrics.record_audio_send_succeeded(g1.generation_id, 240)
     metrics.mark_server_tx_completed(g1.generation_id)
     assert metrics.acknowledge_browser_playback_completed(g1.generation_id) is True
     assert g1.state == "completed"
