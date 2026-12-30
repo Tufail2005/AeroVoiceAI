@@ -914,6 +914,162 @@ async def search_semantic_sql(
     ]
 
 
+def _build_fts_or_query(query: str) -> tuple[str, str] | None:
+    cleaned = query.strip()
+    if not cleaned:
+        return None
+    tokens = [
+        t for t in _normalize(cleaned).split() if len(t) >= 2 and t not in _STOP_WORDS
+    ][:12]
+    if not tokens:
+        tokens = [t for t in _normalize(cleaned).split() if len(t) >= 2][:12]
+    if not tokens:
+        return None
+    return cleaned, " | ".join(tokens)
+
+
+async def search_hybrid_sql(
+    session: AsyncSession,
+    *,
+    organization_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    query: str,
+    query_vector: list[float],
+    limit: int = 10,
+) -> tuple[list[RetrievedChunk], list[RetrievedChunk]]:
+    """Run authorized pgvector cosine + PostgreSQL FTS searches in ONE SQL round trip.
+
+    Returns ``(semantic_rows, fts_rows)`` with identical scoping, ordering, and
+    scoring to calling ``search_semantic_sql`` and ``search_fts_sql`` separately.
+    """
+    fts_parts = _build_fts_or_query(query)
+    if fts_parts is None:
+        return (
+            await search_semantic_sql(
+                session,
+                organization_id=organization_id,
+                agent_id=agent_id,
+                query_vector=query_vector,
+                limit=limit,
+            ),
+            [],
+        )
+    raw_query, or_query = fts_parts
+    vec_lit = _format_vector_literal(query_vector)
+    sql = text(
+        """
+        WITH q AS (
+            SELECT
+                websearch_to_tsquery('english', :raw_query) AS eng_q,
+                to_tsquery('simple', :or_query) AS simp_q
+        ),
+        sem AS (
+            SELECT
+                'semantic'::text AS source_kind,
+                c.id::text AS chunk_id,
+                c.document_id::text AS document_id,
+                d.display_title AS document_title,
+                c.content,
+                c.page_start,
+                c.page_end,
+                c.section_title,
+                c.chunk_type,
+                c.chunk_index,
+                coalesce(c.metadata->>'numerical_validation_status', 'not_applicable') AS numerical_status,
+                (c.embedding <=> CAST(:qvec AS vector)) AS semantic_distance,
+                NULL::double precision AS fts_rank,
+                row_number() OVER (ORDER BY c.embedding <=> CAST(:qvec AS vector) ASC) AS rn
+            FROM public.document_chunks c
+            INNER JOIN public.documents d
+                ON d.id = c.document_id
+               AND d.agent_id = c.agent_id
+               AND d.organization_id = c.organization_id
+            WHERE c.organization_id = :org_id
+              AND c.agent_id = :agent_id
+              AND d.status = 'ready'
+            ORDER BY c.embedding <=> CAST(:qvec AS vector) ASC
+            LIMIT :lim
+        ),
+        fts AS (
+            SELECT
+                'fts'::text AS source_kind,
+                c.id::text AS chunk_id,
+                c.document_id::text AS document_id,
+                d.display_title AS document_title,
+                c.content,
+                c.page_start,
+                c.page_end,
+                c.section_title,
+                c.chunk_type,
+                c.chunk_index,
+                coalesce(c.metadata->>'numerical_validation_status', 'not_applicable') AS numerical_status,
+                NULL::double precision AS semantic_distance,
+                (
+                    ts_rank_cd(c.search_vector, q.eng_q) * 1.5
+                    + ts_rank_cd(c.search_vector, q.simp_q) * 0.5
+                )::double precision AS fts_rank,
+                row_number() OVER (
+                    ORDER BY (
+                        ts_rank_cd(c.search_vector, q.eng_q) * 1.5
+                        + ts_rank_cd(c.search_vector, q.simp_q) * 0.5
+                    ) DESC
+                ) AS rn
+            FROM public.document_chunks c
+            INNER JOIN public.documents d
+                ON d.id = c.document_id
+               AND d.agent_id = c.agent_id
+               AND d.organization_id = c.organization_id
+            CROSS JOIN q
+            WHERE c.organization_id = :org_id
+              AND c.agent_id = :agent_id
+              AND d.status = 'ready'
+              AND (c.search_vector @@ q.eng_q OR c.search_vector @@ q.simp_q)
+            ORDER BY fts_rank DESC
+            LIMIT :lim
+        )
+        SELECT * FROM sem
+        UNION ALL
+        SELECT * FROM fts
+        ORDER BY source_kind ASC, rn ASC
+        """
+    )
+    result = await session.execute(
+        sql,
+        {
+            "raw_query": raw_query,
+            "or_query": or_query,
+            "qvec": vec_lit,
+            "org_id": organization_id,
+            "agent_id": agent_id,
+            "lim": limit,
+        },
+    )
+    semantic_rows: list[RetrievedChunk] = []
+    fts_rows: list[RetrievedChunk] = []
+    for r in result.mappings().all():
+        chunk = RetrievedChunk(
+            chunk_id=r["chunk_id"],
+            document_id=r["document_id"],
+            document_title=r["document_title"],
+            content=r["content"],
+            page_start=r["page_start"],
+            page_end=r["page_end"],
+            section_title=r["section_title"],
+            chunk_type=r["chunk_type"],
+            numerical_status=r["numerical_status"],
+            semantic_distance=(
+                float(r["semantic_distance"]) if r["semantic_distance"] is not None else None
+            ),
+            fts_rank=float(r["fts_rank"]) if r["fts_rank"] is not None else None,
+            chunk_index=int(r["chunk_index"]) if r.get("chunk_index") is not None else None,
+        )
+        if r["source_kind"] == "semantic":
+            semantic_rows.append(chunk)
+        else:
+            fts_rows.append(chunk)
+    return semantic_rows, fts_rows
+
+
 async def search_fts_sql(
     session: AsyncSession,
     *,
@@ -1171,51 +1327,82 @@ class HybridRetriever:
                                 await set_transaction_identity_and_agent(session, user_id, agent_id)
                                 tf = time.perf_counter()
                                 rls_setup_ms = round((tf - t_rls0) * 1000.0, 2)
-                                try:
-                                    fts_rows = await search_fts_sql(
-                                        session,
-                                        organization_id=organization_id,
-                                        agent_id=agent_id,
-                                        query=query,
-                                        limit=self._top_k,
-                                    )
-                                except Exception as exc:
-                                    degraded_mode = "vector_only"
-                                    logger.warning(
-                                        "retrieval_fts_degraded",
-                                        extra={"exception_type": type(exc).__name__},
-                                    )
-                                fts_ms = round((time.perf_counter() - tf) * 1000.0, 2)
-                                if fts_rows and first_candidates_ms == 0.0:
-                                    first_candidates_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
-                                # Wait for the concurrent embedding task while holding the single TX
-                                # so we avoid a second pool_acquire/BEGIN/set_config round trip.
                                 if embed_task is not None:
+                                    # By the time RLS/TX setup completes (~1135 ms remote),
+                                    # concurrent Gemini embedding (~450 ms) is normally done.
                                     query_vec, emb_ms, emb_error_code = await embed_task
                                     embed_task = None
                                 semantic_available = query_vec is not None
                                 if query_vec is not None:
                                     tv = time.perf_counter()
                                     try:
-                                        semantic_rows = await search_semantic_sql(
+                                        semantic_rows, fts_rows = await search_hybrid_sql(
                                             session,
                                             organization_id=organization_id,
                                             agent_id=agent_id,
+                                            query=query,
                                             query_vector=query_vec,
                                             limit=self._top_k,
                                         )
+                                        vec_ms = round((time.perf_counter() - tv) * 1000.0, 2)
+                                        fts_ms = 0.0
                                     except Exception as exc:
-                                        semantic_available = False
-                                        degraded_mode = "lexical_only"
                                         logger.warning(
-                                            "retrieval_vector_degraded",
+                                            "retrieval_hybrid_sql_degraded",
                                             extra={"exception_type": type(exc).__name__},
                                         )
-                                    vec_ms = round((time.perf_counter() - tv) * 1000.0, 2)
-                                    if semantic_rows and first_candidates_ms == 0.0:
+                                        try:
+                                            fts_rows = await search_fts_sql(
+                                                session,
+                                                organization_id=organization_id,
+                                                agent_id=agent_id,
+                                                query=query,
+                                                limit=self._top_k,
+                                            )
+                                        except Exception as fts_exc:
+                                            degraded_mode = "vector_only"
+                                            logger.warning(
+                                                "retrieval_fts_degraded",
+                                                extra={"exception_type": type(fts_exc).__name__},
+                                            )
+                                        fts_ms = round((time.perf_counter() - tv) * 1000.0, 2)
+                                        tv2 = time.perf_counter()
+                                        try:
+                                            semantic_rows = await search_semantic_sql(
+                                                session,
+                                                organization_id=organization_id,
+                                                agent_id=agent_id,
+                                                query_vector=query_vec,
+                                                limit=self._top_k,
+                                            )
+                                        except Exception as vec_exc:
+                                            semantic_available = False
+                                            degraded_mode = "lexical_only"
+                                            logger.warning(
+                                                "retrieval_vector_degraded",
+                                                extra={"exception_type": type(vec_exc).__name__},
+                                            )
+                                        vec_ms = round((time.perf_counter() - tv2) * 1000.0, 2)
+                                    if (semantic_rows or fts_rows) and first_candidates_ms == 0.0:
                                         first_candidates_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
                                 else:
                                     degraded_mode = "lexical_only"
+                                    try:
+                                        fts_rows = await search_fts_sql(
+                                            session,
+                                            organization_id=organization_id,
+                                            agent_id=agent_id,
+                                            query=query,
+                                            limit=self._top_k,
+                                        )
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "retrieval_fts_degraded",
+                                            extra={"exception_type": type(exc).__name__},
+                                        )
+                                    fts_ms = round((time.perf_counter() - tf) * 1000.0, 2)
+                                    if fts_rows and first_candidates_ms == 0.0:
+                                        first_candidates_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
                                 t_cl0 = time.perf_counter()
                             tx_cleanup_ms = round((time.perf_counter() - t_cl0) * 1000.0, 2)
                     finally:

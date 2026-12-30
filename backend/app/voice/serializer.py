@@ -22,6 +22,8 @@ from loguru import logger
 from pipecat.frames.frames import (
     EndFrame,
     Frame,
+    FunctionCallInProgressFrame,
+    FunctionCallResultFrame,
     InputAudioRawFrame,
     InterruptionFrame,
     OutputAudioRawFrame,
@@ -397,6 +399,12 @@ class GenerationOwnedOutputTransport(FastAPIWebsocketOutputTransport):
                 if self._on_audio_queued is not None:
                     self._on_audio_queued(gen_id, pending_bytes, oldest_gen)
                 await sender._audio_queue.put(chunk)
+            return
+
+        if isinstance(frame, (FunctionCallInProgressFrame, FunctionCallResultFrame)):
+            # Bypass paced audio queue so assistant_aggregator triggers LLM continuation
+            # immediately while any acknowledgement finishes playing in FIFO order.
+            await self.push_frame(frame)
             return
 
         if isinstance(frame, TTSStoppedFrame):

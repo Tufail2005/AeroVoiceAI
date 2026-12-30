@@ -3,10 +3,11 @@
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import { useVoiceSession } from "@/hooks/useVoiceSession";
-import type {
-  ConnectionState,
-  KnowledgeSourcesEvent,
-  ToolExecutionEvent,
+import {
+  selectTurnCardOwners,
+  type ConnectionState,
+  type KnowledgeSourcesEvent,
+  type ToolExecutionEvent,
 } from "@/lib/voice/protocol";
 
 export interface VoiceClientProps {
@@ -81,6 +82,8 @@ export default function VoiceClient({
     transcripts,
     knowledgeByGeneration,
     toolsByGeneration,
+    knowledgeByTurn,
+    toolsByTurn,
     providerStatus,
     sttProviderStatus,
     audioDiagnostics,
@@ -103,9 +106,11 @@ export default function VoiceClient({
     setExpandedKeys((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const renderKnowledgeRef = (event: KnowledgeSourcesEvent, genId: number) => {
+  const turnCardOwners = selectTurnCardOwners(transcripts);
+
+  const renderKnowledgeRef = (event: KnowledgeSourcesEvent, cardId: number) => {
     if (event.evidence_status === "skipped") return null;
-    const isExpanded = Boolean(expandedKeys[sourceKey(genId)]);
+    const isExpanded = Boolean(expandedKeys[sourceKey(cardId)]);
     const hasSources = event.sources.length > 0;
     const count = event.sources.length;
     const badgeText =
@@ -124,7 +129,7 @@ export default function VoiceClient({
       <div className="mt-1.5 max-w-[85%] flex flex-col gap-1.5">
         <button
           type="button"
-          onClick={() => hasSources && toggleSources(genId)}
+          onClick={() => hasSources && toggleSources(cardId)}
           disabled={!hasSources}
           aria-expanded={hasSources ? isExpanded : undefined}
           className={`inline-flex items-center gap-2 self-start rounded-xl border px-3 py-1 text-[11px] font-mono transition-colors ${badgeColor} ${
@@ -141,7 +146,7 @@ export default function VoiceClient({
           <ul className="rounded-xl border border-gray-800 bg-gray-900/90 p-3 flex flex-col gap-2.5 text-xs">
             {event.sources.map((src, idx) => (
               <li
-                key={`${genId}-${src.document_id}-${src.source_id || idx}`}
+                key={`${cardId}-${src.document_id}-${src.source_id || idx}`}
                 className="border-b border-gray-800/70 last:border-b-0 pb-2 last:pb-0"
               >
                 <p className="font-medium text-gray-200">
@@ -556,25 +561,55 @@ export default function VoiceClient({
                 {entry.text}
               </p>
               {entry.role === "assistant" &&
-                typeof entry.generationId === "number" &&
-                toolsByGeneration[entry.generationId] &&
-                toolsByGeneration[entry.generationId].length > 0 &&
                 (() => {
-                  const hasKnowledgeCard = Boolean(knowledgeByGeneration[entry.generationId]);
-                  const visibleEvents = hasKnowledgeCard
-                    ? toolsByGeneration[entry.generationId].filter(
+                  const isTurnOwner =
+                    typeof entry.turnId === "number" &&
+                    turnCardOwners.has(entry.key);
+                  const turnKnowledge =
+                    isTurnOwner && typeof entry.turnId === "number"
+                      ? knowledgeByTurn[entry.turnId]
+                      : undefined;
+                  const genKnowledge =
+                    typeof entry.generationId === "number"
+                      ? knowledgeByGeneration[entry.generationId]
+                      : undefined;
+                  const knowledgeEvent =
+                    turnKnowledge ??
+                    (typeof entry.turnId !== "number" ? genKnowledge : undefined);
+                  const knowledgeKey =
+                    knowledgeEvent?.source_generation_id ??
+                    knowledgeEvent?.generation_id ??
+                    entry.generationId ??
+                    entry.turnId ??
+                    0;
+
+                  const turnTools =
+                    isTurnOwner && typeof entry.turnId === "number"
+                      ? toolsByTurn[entry.turnId]
+                      : undefined;
+                  const genTools =
+                    typeof entry.generationId === "number"
+                      ? toolsByGeneration[entry.generationId]
+                      : undefined;
+                  const toolEvents =
+                    turnTools ??
+                    (typeof entry.turnId !== "number" ? genTools : undefined) ??
+                    [];
+                  const visibleEvents = knowledgeEvent
+                    ? toolEvents.filter(
                         (ev) => ev.tool_name !== "search_knowledge",
                       )
-                    : toolsByGeneration[entry.generationId];
-                  return visibleEvents.length > 0 ? renderToolEvents(visibleEvents) : null;
+                    : toolEvents;
+
+                  return (
+                    <>
+                      {visibleEvents.length > 0 &&
+                        renderToolEvents(visibleEvents)}
+                      {knowledgeEvent &&
+                        renderKnowledgeRef(knowledgeEvent, knowledgeKey)}
+                    </>
+                  );
                 })()}
-              {entry.role === "assistant" &&
-                typeof entry.generationId === "number" &&
-                knowledgeByGeneration[entry.generationId] &&
-                renderKnowledgeRef(
-                  knowledgeByGeneration[entry.generationId],
-                  entry.generationId,
-                )}
             </div>
           ))
         )}

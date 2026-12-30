@@ -252,6 +252,8 @@ export interface KnowledgeSourcesEvent {
   session_id: string;
   turn_id?: number;
   generation_id?: number;
+  source_generation_id?: number;
+  continuation_generation_id?: number;
   evidence_status: EvidenceStatus;
   source_count: number;
   duration_ms?: number;
@@ -288,6 +290,8 @@ export interface ToolExecutionEvent {
   session_id: string;
   turn_id?: number;
   generation_id?: number;
+  source_generation_id?: number;
+  continuation_generation_id?: number;
   tool_call_id?: string;
   tool_name?: string;
   tool_display_name: string;
@@ -417,6 +421,14 @@ export function parseServerEvent(raw: string): ServerEvent | null {
   const turnId = typeof parsed.turn_id === "number" ? parsed.turn_id : undefined;
   const generationId =
     typeof parsed.generation_id === "number" ? parsed.generation_id : undefined;
+  const sourceGenerationId =
+    typeof parsed.source_generation_id === "number"
+      ? parsed.source_generation_id
+      : undefined;
+  const continuationGenerationId =
+    typeof parsed.continuation_generation_id === "number"
+      ? parsed.continuation_generation_id
+      : undefined;
 
   switch (parsed.type) {
     case "session_ready":
@@ -587,6 +599,8 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         session_id: parsed.session_id,
         turn_id: turnId,
         generation_id: generationId,
+        source_generation_id: sourceGenerationId,
+        continuation_generation_id: continuationGenerationId,
         evidence_status: status,
         source_count:
           typeof parsed.source_count === "number"
@@ -638,6 +652,8 @@ export function parseServerEvent(raw: string): ServerEvent | null {
         session_id: parsed.session_id,
         turn_id: turnId,
         generation_id: generationId,
+        source_generation_id: sourceGenerationId,
+        continuation_generation_id: continuationGenerationId,
         tool_call_id:
           typeof parsed.tool_call_id === "string"
             ? parsed.tool_call_id
@@ -911,6 +927,89 @@ export function applyToolExecutionEvent(
     return { ...prev, [genId]: nextList };
   }
   return { ...prev, [genId]: [...existing, event] };
+}
+
+/**
+ * Merge a validated knowledge_sources event keyed by logical turn_id.
+ * Survives generation changes between retrieval and continuation answer.
+ */
+export function applyKnowledgeSourcesByTurn(
+  prev: Record<number, KnowledgeSourcesEvent>,
+  event: KnowledgeSourcesEvent,
+  activeSessionId: string | null,
+): Record<number, KnowledgeSourcesEvent> {
+  if (!activeSessionId || event.session_id !== activeSessionId) {
+    return prev;
+  }
+  if (typeof event.turn_id !== "number") {
+    return prev;
+  }
+  return { ...prev, [event.turn_id]: event };
+}
+
+/**
+ * Merge a validated tool execution or confirmation event keyed by logical turn_id.
+ * Deduplicates by tool_call_id / confirmation_id without regressing terminal outcomes.
+ */
+export function applyToolExecutionByTurn(
+  prev: Record<number, ToolExecutionEvent[]>,
+  event: ToolExecutionEvent,
+  activeSessionId: string | null,
+): Record<number, ToolExecutionEvent[]> {
+  if (!activeSessionId || event.session_id !== activeSessionId) {
+    return prev;
+  }
+  if (typeof event.turn_id !== "number") {
+    return prev;
+  }
+  const turnId = event.turn_id;
+  const existing = prev[turnId] ?? [];
+  const callId = event.tool_call_id;
+  const cfmId = event.confirmation?.confirmation_id;
+  const idx = existing.findIndex(
+    (item) =>
+      (callId && item.tool_call_id === callId) ||
+      (cfmId &&
+        item.confirmation?.confirmation_id === cfmId &&
+        item.type === event.type),
+  );
+  if (idx >= 0) {
+    const current = existing[idx];
+    if (
+      current.type === "confirmation_resolved" &&
+      event.type === "confirmation_resolved" &&
+      current.status === event.status &&
+      current.booking_reference === event.booking_reference
+    ) {
+      return prev;
+    }
+    if (
+      current.type === "confirmation_resolved" &&
+      event.type !== "confirmation_resolved"
+    ) {
+      return prev;
+    }
+    const nextList = existing.slice();
+    nextList[idx] = event;
+    return { ...prev, [turnId]: nextList };
+  }
+  return { ...prev, [turnId]: [...existing, event] };
+}
+
+/**
+ * Select the single assistant transcript entry key that owns cards for each turn.
+ * Always picks the latest assistant entry for that turn so cards stay visible
+ * across ack/answer generation changes without duplicating across bubbles.
+ */
+export function selectTurnCardOwners(entries: TranscriptEntry[]): Set<string> {
+  const ownerByTurn = new Map<number, string>();
+  for (const entry of entries) {
+    if (entry.role !== "assistant" || typeof entry.turnId !== "number") {
+      continue;
+    }
+    ownerByTurn.set(entry.turnId, entry.key);
+  }
+  return new Set(ownerByTurn.values());
 }
 
 /** Mark an active assistant transcript entry as interrupted (or remove if unsent/superseded). */

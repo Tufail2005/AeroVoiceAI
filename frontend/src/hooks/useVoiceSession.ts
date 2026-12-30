@@ -10,7 +10,9 @@ import {
   AUDIO_FRAMING,
   GRACEFUL_DISCONNECT_TIMEOUT_MS,
   MAX_WS_BUFFERED_BYTES,
+  applyKnowledgeSourcesByTurn,
   applyProviderStatusEvent,
+  applyToolExecutionByTurn,
   applyToolExecutionEvent,
   applyTranscriptEvent,
   createConnectionLifecycle,
@@ -66,6 +68,8 @@ export interface VoiceSessionState {
   transcripts: TranscriptEntry[];
   knowledgeByGeneration: Record<number, KnowledgeSourcesEvent>;
   toolsByGeneration: Record<number, ToolExecutionEvent[]>;
+  knowledgeByTurn: Record<number, KnowledgeSourcesEvent>;
+  toolsByTurn: Record<number, ToolExecutionEvent[]>;
   providerStatus: ProviderStatusEvent | null;
   sttProviderStatus: ProviderStatusEvent | null;
   audioDiagnostics: AudioDiagnosticsSnapshot | null;
@@ -125,6 +129,12 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     Record<number, KnowledgeSourcesEvent>
   >({});
   const [toolsByGeneration, setToolsByGeneration] = useState<
+    Record<number, ToolExecutionEvent[]>
+  >({});
+  const [knowledgeByTurn, setKnowledgeByTurn] = useState<
+    Record<number, KnowledgeSourcesEvent>
+  >({});
+  const [toolsByTurn, setToolsByTurn] = useState<
     Record<number, ToolExecutionEvent[]>
   >({});
   const [providerStatus, setProviderStatus] =
@@ -606,6 +616,8 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     setTranscripts([]);
     setKnowledgeByGeneration({});
     setToolsByGeneration({});
+    setKnowledgeByTurn({});
+    setToolsByTurn({});
     setAudioDiagnostics(null);
     setElapsedSeconds(0);
     setRemainingSeconds(null);
@@ -1194,12 +1206,16 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
         }
         case "knowledge_sources": {
           if (parsed.session_id !== activeSessionIdRef.current) return;
-          if (typeof parsed.generation_id !== "number") return;
-          const genId = parsed.generation_id;
-          setKnowledgeByGeneration((prev) => ({
-            ...prev,
-            [genId]: parsed,
-          }));
+          if (typeof parsed.generation_id === "number") {
+            const genId = parsed.generation_id;
+            setKnowledgeByGeneration((prev) => ({
+              ...prev,
+              [genId]: parsed,
+            }));
+          }
+          setKnowledgeByTurn((prev) =>
+            applyKnowledgeSourcesByTurn(prev, parsed, activeSessionIdRef.current),
+          );
           break;
         }
         case "tool_started":
@@ -1209,6 +1225,9 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
         case "confirmation_resolved": {
           setToolsByGeneration((prev) =>
             applyToolExecutionEvent(prev, parsed, activeSessionIdRef.current),
+          );
+          setToolsByTurn((prev) =>
+            applyToolExecutionByTurn(prev, parsed, activeSessionIdRef.current),
           );
           break;
         }
@@ -1337,6 +1356,8 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     if (agentChanged) {
       setKnowledgeByGeneration({});
       setToolsByGeneration({});
+      setKnowledgeByTurn({});
+      setToolsByTurn({});
       setTranscripts([]);
       setProviderStatus(null);
     }
@@ -1379,6 +1400,8 @@ export function useVoiceSession(options?: VoiceSessionOptions): VoiceSessionStat
     transcripts,
     knowledgeByGeneration,
     toolsByGeneration,
+    knowledgeByTurn,
+    toolsByTurn,
     providerStatus,
     sttProviderStatus,
     audioDiagnostics,

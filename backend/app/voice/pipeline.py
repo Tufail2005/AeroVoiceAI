@@ -595,6 +595,63 @@ class TranscriptSpeechTimeoutStopStrategy(SpeechTimeoutUserTurnStopStrategy):
         )
 
 
+def compact_historical_knowledge_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Compact bulky ``evidence`` arrays on already-answered ``search_knowledge`` tool messages.
+
+    Leaves the trailing/active tool result untouched, preserves ``tool_call_id`` links
+    and provider metadata (including Gemini thought signatures), and keeps the
+    assistant's spoken answer intact.
+    """
+    import json
+
+    # Find the last assistant message with non-empty text (not just a tool_calls stub).
+    last_answered_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        m = messages[idx]
+        if (
+            m.get("role") == "assistant"
+            and isinstance(m.get("content"), str)
+            and m["content"].strip()
+        ):
+            last_answered_idx = idx
+            break
+    if last_answered_idx <= 0:
+        return messages
+
+    changed = False
+    out = list(messages)
+    for idx in range(last_answered_idx):
+        m = out[idx]
+        if m.get("role") != "tool":
+            continue
+        raw = m.get("content")
+        if not isinstance(raw, str) or '"evidence"' not in raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict) or parsed.get("compacted"):
+            continue
+        ev = parsed.get("evidence")
+        if not isinstance(ev, list) or not ev:
+            continue
+        compacted = {
+            "status": parsed.get("status"),
+            "evidence_sufficient": parsed.get("evidence_sufficient"),
+            "evidence_status": parsed.get("evidence_status"),
+            "evidence": [],
+            "compacted": True,
+            "summary": parsed.get("summary") or f"{len(ev)} evidence excerpt(s)",
+            "note": "Earlier excerpts compacted; call search_knowledge again if additional details are needed.",
+        }
+        new_msg = dict(m)
+        new_msg["content"] = json.dumps(compacted, default=str)
+        out[idx] = new_msg
+        changed = True
+    return out if changed else messages
+
+
 def trim_conversation_context(
     context: LLMContext, max_history_messages: int = MAX_HISTORY_MESSAGES
 ) -> None:
@@ -606,19 +663,21 @@ def trim_conversation_context(
     messages = list(context.get_messages())
     system_messages = [m for m in messages if m.get("role") == "system"]
     other_messages = [m for m in messages if m.get("role") != "system"]
-    if len(other_messages) <= max_history_messages:
+    if len(other_messages) > max_history_messages:
+        start = len(other_messages) - max_history_messages
+        # Step backward to include the assistant tool_calls message and originating user turn
+        # so rolling truncation preserves complete conversational interactions.
+        while start > 0 and other_messages[start].get("role") in ("tool", "assistant"):
+            start -= 1
+        kept = other_messages[start:]
+        # Drop any leading orphaned tool/assistant messages if no preceding user turn exists.
+        while kept and kept[0].get("role") == "tool":
+            kept.pop(0)
+        other_messages = kept
+    compacted = compact_historical_knowledge_results(other_messages)
+    if compacted is other_messages and len(other_messages) == len(messages) - len(system_messages):
         return
-    start = len(other_messages) - max_history_messages
-    # Step backward to include the assistant tool_calls message and originating user turn
-    # so rolling truncation preserves complete conversational interactions.
-    while start > 0 and other_messages[start].get("role") in ("tool", "assistant"):
-        start -= 1
-    kept = other_messages[start:]
-    # Drop any leading orphaned tool/assistant messages if no preceding user turn exists.
-    while kept and kept[0].get("role") == "tool":
-        kept.pop(0)
-    trimmed = system_messages[:1] + kept
-    context.set_messages(trimmed)
+    context.set_messages(system_messages[:1] + compacted)
 
 
 def insert_assistant_reply_ordered(

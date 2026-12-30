@@ -1096,3 +1096,97 @@ test("superseded unsent interim assistant message is removed and never stays liv
   assert.equal(entries[0].generationId, 24);
   assert.equal(entries[0].isFinal, true);
 });
+
+test("turn-scoped card correlation preserves knowledge, availability, and transaction cards across generation changes", async () => {
+  const {
+    applyKnowledgeSourcesByTurn,
+    applyToolExecutionByTurn,
+    applyTranscriptEvent,
+    selectTurnCardOwners,
+    parseServerEvent,
+  } = await import("./protocol.ts");
+
+  const sessionId = "f5afb9673e6d43bcae7d325e05fe2109";
+
+  // Turn 5: retrieval gen 8, ack gen 9, answer gen 10 -> card stays on turn 5 answer
+  const kEvent = parseServerEvent(
+    JSON.stringify({
+      type: "knowledge_sources",
+      session_id: sessionId,
+      turn_id: 5,
+      generation_id: 8,
+      source_generation_id: 8,
+      evidence_status: "sufficient",
+      source_count: 1,
+      sources: [
+        {
+          source_id: "S1",
+          document_id: "doc-1",
+          document_title: "Clinic Guide",
+          page_start: 1,
+          page_end: 1,
+          section_title: "Hours",
+          excerpt: "Open 9 AM to 7 PM",
+          chunk_type: "text",
+        },
+      ],
+    }),
+  );
+  assert.equal(kEvent?.source_generation_id, 8);
+  const kByTurn = applyKnowledgeSourcesByTurn({}, kEvent, sessionId);
+  assert.equal(kByTurn[5]?.sources.length, 1);
+  // Ignores events from another session
+  assert.equal(applyKnowledgeSourcesByTurn(kByTurn, kEvent, "other-session"), kByTurn);
+
+  // Turn 7: availability gen 14, answer gen 15 -> slot card stays on turn 7 answer
+  const availEvent = {
+    type: "tool_completed",
+    session_id: sessionId,
+    turn_id: 7,
+    generation_id: 14,
+    source_generation_id: 14,
+    tool_call_id: "tc-avail",
+    tool_name: "check_appointment_availability",
+    tool_display_name: "Check appointment availability",
+    status: "available",
+    slots: [
+      {
+        slot_id: "slot-1",
+        date: "2026-12-31",
+        start_time: "10:00",
+        doctor: "Dr. Priya",
+        service: "General consultation",
+      },
+    ],
+  };
+  let tByTurn = applyToolExecutionByTurn({}, availEvent, sessionId);
+  assert.equal(tByTurn[7]?.length, 1);
+  // Deduplicates by tool_call_id
+  tByTurn = applyToolExecutionByTurn(tByTurn, availEvent, sessionId);
+  assert.equal(tByTurn[7]?.length, 1);
+
+  // selectTurnCardOwners picks exactly one assistant bubble per turn (the latest/answer)
+  let entries = [];
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: sessionId,
+    turn_id: 5,
+    generation_id: 9,
+    role: "assistant",
+    text: "Let me check that for you.",
+    is_final: true,
+  });
+  entries = applyTranscriptEvent(entries, {
+    type: "transcript",
+    session_id: sessionId,
+    turn_id: 5,
+    generation_id: 10,
+    role: "assistant",
+    text: "We are open Monday to Saturday, 9 AM to 7 PM.",
+    is_final: true,
+  });
+  const owners = selectTurnCardOwners(entries);
+  assert.equal(owners.size, 1);
+  assert.equal(owners.has(`${sessionId}:5:gen:10:assistant`), true);
+  assert.equal(owners.has(`${sessionId}:5:gen:9:assistant`), false);
+});

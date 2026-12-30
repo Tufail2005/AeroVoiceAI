@@ -222,6 +222,7 @@ class ToolExecutor:
             payload["turn_id"] = tid_val
         if isinstance(generation_id, int):
             payload["generation_id"] = generation_id
+            payload["source_generation_id"] = generation_id
         if tool_call_id:
             payload["tool_call_id"] = tool_call_id
         if duration_ms is not None:
@@ -622,6 +623,7 @@ class ToolExecutor:
                 fail_event["turn_id"] = tid_val
             if isinstance(generation_id, int):
                 fail_event["generation_id"] = generation_id
+                fail_event["source_generation_id"] = generation_id
             await self._emit(fail_event)
             return {
                 "status": "failed",
@@ -725,6 +727,7 @@ class ToolExecutor:
                 event_payload["turn_id"] = tid_val
             if isinstance(generation_id, int):
                 event_payload["generation_id"] = generation_id
+                event_payload["source_generation_id"] = generation_id
             await self._emit(event_payload)
         return {
             "status": "found" if sufficient else "no_relevant_evidence",
