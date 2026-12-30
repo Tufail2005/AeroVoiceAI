@@ -328,15 +328,33 @@ def parse_bedrooms(raw: int | str | None) -> int | None:
 # --- Tool input schemas (strict, extra="forbid") ---
 
 
+class SearchKnowledgeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(..., min_length=1, max_length=300)
+
+
 class CheckAppointmentAvailabilityInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    date_text: str = Field(..., min_length=1, max_length=80)
-    service_name: str | None = Field(default=None, max_length=120)
+    date: str | None = Field(default=None, max_length=80)
+    doctor: str | None = Field(default=None, max_length=120)
+    service: str | None = Field(default=None, max_length=120)
     period: Literal["morning", "afternoon", "evening", "any"] = "any"
-    preferred_time: str | None = Field(default=None, max_length=40)
-    provider_name: str | None = Field(default=None, max_length=120)
-    search_days: int = Field(default=1, ge=1, le=7)
+
+
+class BookAppointmentInput(BaseModel):
+    """LLM-callable input to propose, approve, or decline a verified booking.
+
+    Never accepts arbitrary confirmation booleans or tenant authority fields.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    slot_id: str = Field(..., min_length=1, max_length=80)
+    patient_name: str = Field(..., min_length=1, max_length=120)
+    patient_phone: str | None = Field(default=None, max_length=32)
+    decision: Literal["propose", "approve", "decline"] | None = Field(default=None)
 
 
 class PrepareAppointmentBookingInput(BaseModel):
@@ -351,15 +369,16 @@ class PrepareAppointmentBookingInput(BaseModel):
 
 
 class CancelAppointmentInput(BaseModel):
-    """LLM-callable input to *prepare* cancellation of a session-authorized booking.
+    """LLM-callable input to propose, approve, or decline a current-session cancellation.
 
-    Never accepts confirmation flags or arbitrary appointment IDs as execution authority.
+    Never accepts arbitrary confirmation booleans as execution authority.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    booking_reference: str | None = Field(default=None, max_length=40)
+    booking_reference: str = Field(..., min_length=1, max_length=40)
     reason: str | None = Field(default=None, max_length=200)
+    decision: Literal["propose", "approve", "decline"] | None = Field(default=None)
 
 
 class SearchPropertiesInput(BaseModel):

@@ -243,6 +243,7 @@ export interface KnowledgeSource {
   section_title: string | null;
   excerpt: string;
   chunk_type: string;
+  chunk_index?: number | null;
   verified?: boolean;
 }
 
@@ -253,7 +254,28 @@ export interface KnowledgeSourcesEvent {
   generation_id?: number;
   evidence_status: EvidenceStatus;
   source_count: number;
+  duration_ms?: number;
   sources: KnowledgeSource[];
+}
+
+export interface AvailabilitySlot {
+  slot_id: string;
+  date: string;
+  start_time: string;
+  end_time?: string;
+  doctor: string;
+  service: string;
+}
+
+export interface BookingCardDetails {
+  booking_reference?: string | null;
+  patient_name?: string;
+  service_name?: string;
+  provider_name?: string;
+  local_date?: string;
+  local_time?: string;
+  end_time?: string;
+  status?: string;
 }
 
 export interface ToolExecutionEvent {
@@ -267,6 +289,7 @@ export interface ToolExecutionEvent {
   turn_id?: number;
   generation_id?: number;
   tool_call_id?: string;
+  tool_name?: string;
   tool_display_name: string;
   status: string;
   duration_ms?: number;
@@ -275,13 +298,18 @@ export interface ToolExecutionEvent {
   confirmation_state?: string;
   confirmation?: {
     confirmation_id?: string;
+    proposal_revision?: number;
     action_type?: string;
+    patient_name?: string;
     service_name?: string;
     provider_name?: string;
     local_date?: string;
     local_time?: string;
+    end_time?: string;
     booking_reference?: string | null;
   };
+  booking?: BookingCardDetails;
+  slots?: AvailabilitySlot[];
 }
 
 export interface SessionEndEvent {
@@ -549,6 +577,8 @@ export function parseServerEvent(raw: string): ServerEvent | null {
             typeof item.section_title === "string" ? item.section_title : null,
           excerpt: item.excerpt,
           chunk_type: typeof item.chunk_type === "string" ? item.chunk_type : "text",
+          chunk_index:
+            typeof item.chunk_index === "number" ? item.chunk_index : null,
           verified: typeof item.verified === "boolean" ? item.verified : false,
         });
       }
@@ -562,6 +592,10 @@ export function parseServerEvent(raw: string): ServerEvent | null {
           typeof parsed.source_count === "number"
             ? parsed.source_count
             : sources.length,
+        duration_ms:
+          typeof parsed.duration_ms === "number"
+            ? parsed.duration_ms
+            : undefined,
         sources,
       };
     }
@@ -576,6 +610,29 @@ export function parseServerEvent(raw: string): ServerEvent | null {
       const rawCfm = isObject(parsed.confirmation)
         ? parsed.confirmation
         : undefined;
+      const rawBooking = isObject(parsed.booking) ? parsed.booking : undefined;
+      const slots: AvailabilitySlot[] = [];
+      if (Array.isArray(parsed.slots)) {
+        for (const s of parsed.slots) {
+          if (
+            isObject(s) &&
+            typeof s.slot_id === "string" &&
+            typeof s.date === "string" &&
+            typeof s.start_time === "string" &&
+            typeof s.doctor === "string" &&
+            typeof s.service === "string"
+          ) {
+            slots.push({
+              slot_id: s.slot_id,
+              date: s.date,
+              start_time: s.start_time,
+              end_time: typeof s.end_time === "string" ? s.end_time : undefined,
+              doctor: s.doctor,
+              service: s.service,
+            });
+          }
+        }
+      }
       return {
         type: parsed.type,
         session_id: parsed.session_id,
@@ -585,6 +642,8 @@ export function parseServerEvent(raw: string): ServerEvent | null {
           typeof parsed.tool_call_id === "string"
             ? parsed.tool_call_id
             : undefined,
+        tool_name:
+          typeof parsed.tool_name === "string" ? parsed.tool_name : undefined,
         tool_display_name: parsed.tool_display_name,
         status: typeof parsed.status === "string" ? parsed.status : "running",
         duration_ms:
@@ -607,9 +666,17 @@ export function parseServerEvent(raw: string): ServerEvent | null {
                 typeof rawCfm.confirmation_id === "string"
                   ? rawCfm.confirmation_id
                   : undefined,
+              proposal_revision:
+                typeof rawCfm.proposal_revision === "number"
+                  ? rawCfm.proposal_revision
+                  : undefined,
               action_type:
                 typeof rawCfm.action_type === "string"
                   ? rawCfm.action_type
+                  : undefined,
+              patient_name:
+                typeof rawCfm.patient_name === "string"
+                  ? rawCfm.patient_name
                   : undefined,
               service_name:
                 typeof rawCfm.service_name === "string"
@@ -627,12 +694,53 @@ export function parseServerEvent(raw: string): ServerEvent | null {
                 typeof rawCfm.local_time === "string"
                   ? rawCfm.local_time
                   : undefined,
+              end_time:
+                typeof rawCfm.end_time === "string"
+                  ? rawCfm.end_time
+                  : undefined,
               booking_reference:
                 typeof rawCfm.booking_reference === "string"
                   ? rawCfm.booking_reference
                   : null,
             }
           : undefined,
+        booking: rawBooking
+          ? {
+              booking_reference:
+                typeof rawBooking.booking_reference === "string"
+                  ? rawBooking.booking_reference
+                  : null,
+              patient_name:
+                typeof rawBooking.patient_name === "string"
+                  ? rawBooking.patient_name
+                  : undefined,
+              service_name:
+                typeof rawBooking.service_name === "string"
+                  ? rawBooking.service_name
+                  : undefined,
+              provider_name:
+                typeof rawBooking.provider_name === "string"
+                  ? rawBooking.provider_name
+                  : undefined,
+              local_date:
+                typeof rawBooking.local_date === "string"
+                  ? rawBooking.local_date
+                  : undefined,
+              local_time:
+                typeof rawBooking.local_time === "string"
+                  ? rawBooking.local_time
+                  : undefined,
+              end_time:
+                typeof rawBooking.end_time === "string"
+                  ? rawBooking.end_time
+                  : undefined,
+              status:
+                typeof rawBooking.status === "string"
+                  ? rawBooking.status
+                  : undefined,
+            }
+          : undefined,
+        slots: slots.length > 0 ? slots : undefined,
       };
     }
     case "provider_status": {
@@ -773,9 +881,14 @@ export function applyToolExecutionEvent(
   const genId = event.generation_id;
   const existing = prev[genId] ?? [];
   const callId = event.tool_call_id;
-  const idx = callId
-    ? existing.findIndex((item) => item.tool_call_id === callId)
-    : -1;
+  const cfmId = event.confirmation?.confirmation_id;
+  const idx = existing.findIndex(
+    (item) =>
+      (callId && item.tool_call_id === callId) ||
+      (cfmId &&
+        item.confirmation?.confirmation_id === cfmId &&
+        item.type === event.type),
+  );
   if (idx >= 0) {
     const current = existing[idx];
     // Never regress a terminal booked/declined/failed confirmation with a stale duplicate.

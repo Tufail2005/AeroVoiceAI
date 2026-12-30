@@ -485,6 +485,7 @@ def select_adaptive_context(
             fts_rank=chunks[i].fts_rank,
             rrf_score=chunks[i].rrf_score,
             source_label=f"S{out_idx}",
+            chunk_index=chunks[i].chunk_index,
         )
         for out_idx, i in enumerate(selected_indices, start=1)
     ]
@@ -515,6 +516,7 @@ class RetrievedChunk:
     fts_rank: float | None = None
     rrf_score: float = 0.0
     source_label: str = ""
+    chunk_index: int | None = None
 
     @property
     def page_range_label(self) -> str:
@@ -538,6 +540,7 @@ class RetrievedChunk:
             "section_title": self.section_title,
             "excerpt": excerpt,
             "chunk_type": self.chunk_type,
+            "chunk_index": self.chunk_index,
             "verified": False,  # Retrieved reference, not yet LLM-verified citation.
         }
 
@@ -558,6 +561,7 @@ class RetrievalResult:
     full_text_search_ms: float = 0.0
     tx_cleanup_ms: float = 0.0
     fusion_ms: float = 0.0
+    evidence_select_ms: float = 0.0
     retrieval_total_ms: float = 0.0
     retrieval_first_candidates_ms: float = 0.0
     retrieval_sufficient_evidence_ms: float = 0.0
@@ -577,20 +581,12 @@ def _normalize(raw: str) -> str:
 
 
 def should_retrieve(user_text: str, *, has_ready_documents: bool = True) -> tuple[bool, str | None]:
-    """Lightweight English routing deciding whether a committed turn needs RAG."""
+    """Return eligibility only; the LLM decides when to invoke search_knowledge."""
     if not has_ready_documents:
         return False, "no_ready_documents"
-    from app.voice.routing import route_utterance
-
-    decision = route_utterance(
-        user_text,
-        is_final=True,
-        has_ready_documents=has_ready_documents,
-    )
-    skip = decision.skip_reason
-    if skip in ("greeting_or_small_talk", "contextual_acknowledgement", "explicit_stop_pause"):
-        skip = "greeting_or_filler"
-    return decision.should_retrieve, skip
+    if not (user_text or "").strip():
+        return False, "empty_query"
+    return True, None
 
 
 def expand_followup_query(
@@ -677,6 +673,7 @@ def rrf_fuse(
                 semantic_distance=existing.semantic_distance,
                 fts_rank=chunk.fts_rank,
                 rrf_score=scores[chunk.chunk_id],
+                chunk_index=existing.chunk_index if existing.chunk_index is not None else chunk.chunk_index,
             )
         else:
             by_id[chunk.chunk_id] = chunk
@@ -707,6 +704,7 @@ def rrf_fuse(
                 fts_rank=candidate.fts_rank,
                 rrf_score=round(score, 6),
                 source_label=f"S{len(selected) + 1}",
+                chunk_index=candidate.chunk_index,
             )
         )
         if len(selected) >= final_k:
@@ -874,6 +872,7 @@ async def search_semantic_sql(
             c.page_end,
             c.section_title,
             c.chunk_type,
+            c.chunk_index,
             coalesce(c.metadata->>'numerical_validation_status', 'not_applicable') AS numerical_status,
             (c.embedding <=> CAST(:qvec AS vector)) AS semantic_distance
         FROM public.document_chunks c
@@ -909,6 +908,7 @@ async def search_semantic_sql(
             chunk_type=r["chunk_type"],
             numerical_status=r["numerical_status"],
             semantic_distance=float(r["semantic_distance"]) if r["semantic_distance"] is not None else None,
+            chunk_index=int(r["chunk_index"]) if r.get("chunk_index") is not None else None,
         )
         for r in result.mappings().all()
     ]
@@ -952,6 +952,7 @@ async def search_fts_sql(
             c.page_end,
             c.section_title,
             c.chunk_type,
+            c.chunk_index,
             coalesce(c.metadata->>'numerical_validation_status', 'not_applicable') AS numerical_status,
             (
                 ts_rank_cd(c.search_vector, q.eng_q) * 1.5
@@ -993,6 +994,7 @@ async def search_fts_sql(
             chunk_type=r["chunk_type"],
             numerical_status=r["numerical_status"],
             fts_rank=float(r["fts_rank"]) if r["fts_rank"] is not None else 0.0,
+            chunk_index=int(r["chunk_index"]) if r.get("chunk_index") is not None else None,
         )
         for r in result.mappings().all()
     ]
@@ -1244,6 +1246,8 @@ class HybridRetriever:
                     k=self._rrf_k,
                     final_k=max(self._final_k, self._adaptive_max_k) if self._adaptive_context_enabled else self._final_k,
                 )
+                fusion_ms = round((time.perf_counter() - fusion_start) * 1000.0, 2)
+                select_start = time.perf_counter()
                 fused_count = len(fused_all)
                 adapt_reason = "disabled"
                 adapt_signals: list[str] = []
@@ -1261,13 +1265,13 @@ class HybridRetriever:
                 else:
                     fused = fused_all
                 est_tokens = sum(len(c.content) for c in fused) // 4
-                fusion_ms = round((time.perf_counter() - fusion_start) * 1000.0, 2)
 
                 status = assess_evidence(
                     fused,
                     query=query,
                     semantic_available=semantic_available or mode == "fts",
                 )
+                evidence_select_ms = round((time.perf_counter() - select_start) * 1000.0, 2)
                 if evidence_truncated and status == "sufficient":
                     status = "weak"
                 total_wall_ms = round((time.perf_counter() - total_start) * 1000.0, 2)
@@ -1285,6 +1289,7 @@ class HybridRetriever:
                     full_text_search_ms=fts_ms,
                     tx_cleanup_ms=round(tx_cleanup_ms, 2),
                     fusion_ms=fusion_ms,
+                    evidence_select_ms=evidence_select_ms,
                     retrieval_total_ms=total_wall_ms,
                     retrieval_first_candidates_ms=first_candidates_ms or total_wall_ms,
                     retrieval_sufficient_evidence_ms=sufficient_evidence_ms,

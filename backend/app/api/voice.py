@@ -874,12 +874,14 @@ async def voice_websocket(websocket: WebSocket) -> None:
                     pipeline_kwargs["has_ready_documents"] = bootstrapped_has_docs
 
                 db_mgr: DatabaseManager | None = getattr(websocket.app.state, "db", None)
-                if (
-                    db_mgr is not None
-                    and db_mgr.is_configured
-                    and pipeline_factory is _build_default_pipeline
-                    and bootstrapped_tools
-                ):
+                from app.tools.appointment_simulator import get_appointment_simulator
+                from app.tools.registry import normalize_enabled_tools
+
+                effective_tools = normalize_enabled_tools(
+                    bootstrapped_tools,
+                    has_ready_documents=bootstrapped_has_docs,
+                )
+                if pipeline_factory is _build_default_pipeline and effective_tools:
                     try:
                         from app.tools.confirmation import SessionToolMemory
                         from app.tools.execution import ToolExecutor
@@ -893,19 +895,27 @@ async def voice_websocket(websocket: WebSocket) -> None:
                             agent_id=agent_config.agent_id,
                             confirmation_ttl_seconds=settings.booking_confirmation_ttl_seconds,
                         )
+                        app_sim = getattr(
+                            websocket.app.state,
+                            "appointment_simulator",
+                            None,
+                        ) or get_appointment_simulator()
                         pipeline_kwargs["tool_executor"] = ToolExecutor(
-                            db=db_mgr,
+                            db=db_mgr if (db_mgr is not None and db_mgr.is_configured) else None,
                             user_id=user.user_id,
                             organization_id=org_uuid,
                             agent_id=agent_uuid,
-                            enabled_tools=set(bootstrapped_tools),
+                            enabled_tools=effective_tools,
                             memory=tool_mem,
                             metrics=metrics,
+                            retriever=retriever,
+                            has_ready_documents=bootstrapped_has_docs,
+                            appointment_simulator=app_sim,
                             timezone_name=settings.business_timezone,
                             max_calls_per_turn=settings.tool_max_calls_per_turn,
                             tool_timeout_seconds=settings.tool_timeout_seconds,
                         )
-                        pipeline_kwargs["enabled_tools"] = set(bootstrapped_tools)
+                        pipeline_kwargs["enabled_tools"] = effective_tools
                     except Exception as exc:
                         logger.warning(
                             "ws_tool_load_failed",
@@ -1071,8 +1081,8 @@ async def voice_websocket(websocket: WebSocket) -> None:
                 # preserving already-executing authorized writes (awaited in cleanup).
                 tm_exp = getattr(bundle, "tool_memory", None)
                 if tm_exp is not None:
-                    tm_exp.invalidate_pending("expired")
-                    tm_exp.invalidate_pending_cancellation("expired")
+                    tm_exp.clear_pending_booking("expired")
+                    tm_exp.clear_pending_cancellation("expired")
                 await _send_json_safe(
                     websocket,
                     make_control_event(

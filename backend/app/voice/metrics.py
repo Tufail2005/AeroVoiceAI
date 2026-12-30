@@ -1384,11 +1384,21 @@ class SessionMetrics:
             tool_result_received_at=tool_result_received_at or time.perf_counter(),
             error_source_generation_id=source_generation_id,
         )
-        # Close the superseded originating LLM generation when deterministic_direct
-        # takes ownership so it can never remain interruptible after the response finishes.
-        if strategy == "deterministic_direct" and source_generation_id is not None:
+        # Close the superseded originating LLM generation when a separate tool-response
+        # generation takes ownership so it can never remain interruptible after finishing.
+        if (
+            strategy in ("deterministic_direct", "llm_continuation")
+            and source_generation_id is not None
+        ):
             src = self._generations.get(source_generation_id)
-            if src is not None and not src.is_terminal and not src.is_tool_response:
+            if (
+                src is not None
+                and not src.is_terminal
+                and not src.is_tool_response
+                and not src.is_tool_acknowledgement
+                and not src.is_retrieval_acknowledgement
+                and not src.is_error_announcement
+            ):
                 src.state = "completed"
                 src.superseded_by_generation_id = gen_id
                 if src.audio_bytes_sent <= 0:

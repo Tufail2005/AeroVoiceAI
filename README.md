@@ -25,15 +25,43 @@ Real-time English voice assistant built with a Next.js frontend and a FastAPI + 
 flowchart LR
     Browser["Browser (Next.js 16)<br/>AudioWorklet 16 kHz + Web Audio 24 kHz"]
     API["FastAPI + Uvicorn (single worker)<br/>Pipecat 1.19.0 Pipeline"]
-    DG_STT["Deepgram Nova-3 STT<br/>(language=en)"]
-    GROQ["Groq LLM<br/>(openai/gpt-oss-20b)"]
-    DG_TTS["Deepgram Aura TTS<br/>(aura-asteria-en)"]
+    DG_STT["Deepgram Nova-3 STT<br/>(+ VAD / TurnSense)"]
+    LLM["ResilientLLMService<br/>(Native Tool Calling)"]
+    TOOLS["ToolExecutor<br/>(4 Dental Tools + Isolated Real Estate)"]
+    SIM["In-Memory AppointmentSimulator<br/>(Rolling 7-Day Demo Schedule)"]
+    RAG["Hybrid RAG<br/>(pgvector + FTS + RRF)"]
+    DG_TTS["Deepgram Aura-2 Streaming TTS"]
 
     Browser <-->|"HTTPS / WSS (/ws)<br/>Binary PCM + JSON events"| API
-    API --> DG_STT
-    API --> GROQ
-    API --> DG_TTS
+    API --> DG_STT --> LLM
+    LLM <-->|"optional native tool calls"| TOOLS
+    TOOLS --> SIM
+    TOOLS --> RAG
+    LLM --> DG_TTS --> Browser
 ```
+
+### LLM-Driven Native Tool Calling
+
+The LLM owns conversational understanding, intent recognition, context tracking, caller/patient distinction, and tool selection. Pre-LLM deterministic conversational routing and regex extraction have been removed.
+
+Exactly four dental tools are exposed when enabled:
+
+- `search_knowledge` — Authorized hybrid RAG lookup (`pgvector` + FTS + RRF) over tenant documents.
+- `check_appointment_availability` — Filters optional (`date`, `doctor`, `service`, `period`); returns up to 3 verified future slots with stable `slot_id`.
+- `book_appointment` — Two-phase approval (`confirmation_required` → explicit caller approval → atomic booking). Never accepts `confirmed=true` from model arguments.
+- `cancel_appointment` — Cancels only appointments created in the current voice session after separate explicit approval (`cancellation_confirmation_required`).
+
+Real-estate tools (`search_properties`, `get_property_details`, `check_property_availability`) remain isolated and unchanged.
+
+### Temporary Appointment Simulator (`backend/app/tools/appointment_simulator.py`)
+
+For demonstration, dental appointment inventory runs in memory with an `asyncio.Lock` for atomic allocation:
+
+- Rolling 7-calendar-day schedule in the business timezone (`Asia/Kolkata` by default).
+- Providers: **Dr. Priya Nair**, **Dr. Arjun Rao**. Services: **General consultation**, **Dental cleaning**, **Root canal**.
+- Hours: Mon–Fri 9 AM–7 PM, Sat 9 AM–3 PM, Sun closed.
+- Isolated per `(organization_id, agent_id)`; expired slots and past bookings are pruned on every operation while future bookings remain preserved until restart.
+- Appointments reset when the backend process restarts. No database migrations or external schedulers are required.
 
 ## Technology Stack
 

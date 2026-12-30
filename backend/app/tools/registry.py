@@ -6,10 +6,11 @@ from typing import Any
 from pydantic import BaseModel
 
 from app.tools.schemas import (
+    BookAppointmentInput,
     CancelAppointmentInput,
     CheckAppointmentAvailabilityInput,
-    PrepareAppointmentBookingInput,
     PropertyReferenceInput,
+    SearchKnowledgeInput,
     SearchPropertiesInput,
     ToolClassification,
     ToolDomain,
@@ -34,18 +35,37 @@ class ToolSpec:
 
 
 TOOL_REGISTRY: dict[str, ToolSpec] = {
+    "search_knowledge": ToolSpec(
+        tool_name="search_knowledge",
+        display_name="Search knowledge base",
+        description=(
+            "Search authorized clinic documents for business-specific facts: consultation "
+            "prices, treatment costs, opening hours, address, inclusions, exclusions, "
+            "cancellation policies, or insurance. Call this tool again whenever a factual "
+            "question is not already answered by prior retrieved evidence. Never guess facts."
+        ),
+        domain="dental",
+        classification="read_only",
+        input_model=SearchKnowledgeInput,
+        timeout_seconds=6.0,
+        llm_callable=True,
+        json_properties={
+            "query": {
+                "type": "string",
+                "description": "Concise search query for the clinic knowledge documents.",
+            },
+        },
+        required_fields=("query",),
+    ),
     "check_appointment_availability": ToolSpec(
         tool_name="check_appointment_availability",
         display_name="Check appointment availability",
         description=(
-            "Check live dental appointment slots in one query. ONLY call when the user "
-            "explicitly asks about appointment times, availability, scheduling, or booking "
-            "(or follows up on an active booking flow). Do NOT call merely because the user "
-            "mentions a symptom or dental problem such as a cavity or toothache. For exact-date "
-            "requests pass date_text (e.g. 'tomorrow', 'next Monday', '2026-12-28'). For open-ended "
-            "requests like 'when is your next available appointment?' or 'when do you have "
-            "availability?', pass date_text='next available' with search_days=7 to find "
-            "the earliest upcoming openings in a single call instead of calling repeatedly."
+            "Check live available future appointment slots. Always call this tool for explicit "
+            "questions about current inventory (including whether a cancelled slot is available "
+            "again). All filters are optional. Only pass a service requested by the caller; never "
+            "infer a treatment from symptoms or phone numbers. Preserve existing service preferences "
+            "unless corrected. Returns exact slot_id values."
         ),
         domain="dental",
         classification="read_only",
@@ -53,121 +73,110 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         timeout_seconds=6.0,
         llm_callable=True,
         json_properties={
-            "date_text": {
+            "date": {
+                "type": "string",
+                "description": "Optional date such as 'YYYY-MM-DD', 'today', or 'tomorrow'.",
+            },
+            "doctor": {
+                "type": "string",
+                "description": "Optional doctor name requested by the caller.",
+            },
+            "service": {
                 "type": "string",
                 "description": (
-                    "Requested date ('today', 'tomorrow', 'next Monday', '2026-12-28') "
-                    "or 'next available' for the earliest upcoming openings."
+                    "Optional service explicitly requested by the caller: "
+                    "General consultation, Dental cleaning, or Root canal."
                 ),
-            },
-            "service_name": {
-                "type": "string",
-                "description": "Optional service: General consultation, Dental cleaning, or Root canal consultation.",
             },
             "period": {
                 "type": "string",
                 "enum": ["morning", "afternoon", "evening", "any"],
-                "description": "Preferred time of day.",
-            },
-            "preferred_time": {
-                "type": "string",
-                "description": "Optional preferred time such as '3 PM' or 'around 4 PM'.",
-            },
-            "provider_name": {
-                "type": "string",
-                "description": "Optional dentist name.",
-            },
-            "search_days": {
-                "type": "integer",
-                "description": "Number of consecutive days to search (1 for exact date, up to 7 for next-available range).",
-            },
-        },
-        required_fields=("date_text",),
-    ),
-    "prepare_appointment_booking": ToolSpec(
-        tool_name="prepare_appointment_booking",
-        display_name="Prepare appointment booking",
-        description=(
-            "Prepare a dental appointment booking summary for explicit user confirmation. "
-            "Does NOT create the booking. Always pass the 1-based slot_option from the "
-            "latest availability check when the user chooses a slot like 'the first one' or 'the second one'."
-        ),
-        domain="dental",
-        classification="prepares_write",
-        input_model=PrepareAppointmentBookingInput,
-        timeout_seconds=6.0,
-        requires_tools=("check_appointment_availability",),
-        llm_callable=True,
-        json_properties={
-            "slot_option": {
-                "type": "integer",
-                "description": "1-based index of the slot from the most recent availability check.",
-            },
-            "date_text": {
-                "type": "string",
-                "description": "Optional date if the user specifies a new date directly.",
-            },
-            "preferred_time": {
-                "type": "string",
-                "description": "Optional time if the user specifies a new time directly.",
-            },
-            "service_name": {
-                "type": "string",
-                "description": "Optional dental service name.",
-            },
-            "customer_name": {
-                "type": "string",
-                "description": "Customer's name when provided by the user.",
-            },
-            "customer_phone": {
-                "type": "string",
-                "description": "Optional customer phone number.",
+                "description": "Optional preferred time of day.",
             },
         },
         required_fields=(),
     ),
     "book_appointment": ToolSpec(
         tool_name="book_appointment",
-        display_name="Confirm appointment booking",
+        display_name="Book appointment",
         description=(
-            "Authorize server-side transactional booking after the user explicitly confirms "
-            "a prepared appointment summary. Never invoked directly by the LLM."
+            "Prepare a booking proposal (does NOT commit the booking) for an exact slot_id "
+            "returned by check_appointment_availability. Call immediately once the caller has "
+            "selected ONE unambiguous verified slot and patient_name is known. If multiple offered "
+            "slots match the caller's partial request (e.g., multiple times for the same doctor), "
+            "do NOT pick the first slot—ask a brief clarification question listing the matching times. "
+            "Never construct or guess slot_id. Phone number is not needed. Do NOT ask your own "
+            "'should I book?' approval question; the backend speaks the single authoritative approval summary."
         ),
         domain="dental",
         classification="confirmation_required",
-        input_model=PrepareAppointmentBookingInput,
+        input_model=BookAppointmentInput,
         timeout_seconds=8.0,
-        requires_tools=("check_appointment_availability", "prepare_appointment_booking"),
-        llm_callable=False,
+        requires_tools=("check_appointment_availability",),
+        llm_callable=True,
+        json_properties={
+            "slot_id": {
+                "type": "string",
+                "description": (
+                    "Exact slot_id returned by check_appointment_availability for the ONE "
+                    "unambiguously selected slot. Never default to the first slot when multiple "
+                    "offered slots match the caller's description."
+                ),
+            },
+            "patient_name": {
+                "type": "string",
+                "description": (
+                    "Exact latest patient name spelling supplied by the caller. Never combine "
+                    "parts of conflicting earlier and later names; if unclear, ask once to clarify."
+                ),
+            },
+            "decision": {
+                "type": "string",
+                "enum": ["propose", "approve", "decline"],
+                "description": (
+                    "Defaults to 'propose'. Pass 'approve' only when the caller clearly approves "
+                    "an existing delivery-verified pending booking in their latest utterance, or "
+                    "'decline' when they clearly refuse it. Backend independently verifies consent."
+                ),
+            },
+        },
+        required_fields=("slot_id", "patient_name"),
     ),
     "cancel_appointment": ToolSpec(
         tool_name="cancel_appointment",
         display_name="Cancel appointment",
-        description="Cancel an eligible confirmed appointment after explicit caller approval.",
+        description=(
+            "Prepare a cancellation proposal (does NOT commit the cancellation) for a verified "
+            "booking_reference created in this session. Call immediately once cancellation intent "
+            "and target appointment are clear. Do NOT ask your own confirmation question; the "
+            "backend speaks the single authoritative approval summary."
+        ),
         domain="dental",
         classification="confirmation_required",
         input_model=CancelAppointmentInput,
         timeout_seconds=8.0,
-        requires_tools=(
-            "check_appointment_availability",
-            "prepare_appointment_booking",
-            "book_appointment",
-        ),
+        requires_tools=("check_appointment_availability", "book_appointment"),
         llm_callable=True,
         json_properties={
             "booking_reference": {
                 "type": "string",
-                "description": (
-                    "Optional booking reference (only for disambiguating appointments confirmed "
-                    "during this current voice session)."
-                ),
+                "description": "Verified booking reference created in this session.",
             },
             "reason": {
                 "type": "string",
-                "description": "Optional brief reason for the cancellation request.",
+                "description": "Optional brief reason for cancellation.",
+            },
+            "decision": {
+                "type": "string",
+                "enum": ["propose", "approve", "decline"],
+                "description": (
+                    "Defaults to 'propose'. Pass 'approve' only when the caller clearly approves "
+                    "an existing delivery-verified pending cancellation in their latest utterance, or "
+                    "'decline' when they clearly refuse it. Backend independently verifies consent."
+                ),
             },
         },
-        required_fields=(),
+        required_fields=("booking_reference",),
     ),
     "search_properties": ToolSpec(
         tool_name="search_properties",
@@ -175,9 +184,7 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         description=(
             "Search live real estate listings by city, location, bedroom count (BHK), "
             "minimum/maximum budget in INR (accepts '60 lakh', '1.5 crore', or integer rupees), "
-            "property type, furnishing status, and availability. ONLY call when the user explicitly "
-            "asks to search, view, or filter properties — never merely because they mention a city "
-            "or personal background."
+            "property type, furnishing status, and availability."
         ),
         domain="real_estate",
         classification="read_only",
@@ -303,6 +310,28 @@ def validate_tool_selection(enabled_tools: list[str]) -> tuple[list[str], str | 
 
     ordered = [name for name in TOOL_REGISTRY if name in seen]
     return ordered, None
+
+
+def normalize_enabled_tools(
+    raw_tools: set[str] | list[str] | None,
+    *,
+    has_ready_documents: bool = False,
+) -> set[str]:
+    """Preserve compatibility with legacy DB tool rows without migrations."""
+    normalized: set[str] = set()
+    for name in raw_tools or ():
+        if name in TOOL_REGISTRY:
+            normalized.add(name)
+        elif name == "prepare_appointment_booking":
+            # Legacy DB configs used prepare_appointment_booking before consolidation.
+            normalized.add("book_appointment")
+    if has_ready_documents and "search_knowledge" in (raw_tools or ()) or (
+        has_ready_documents and "search_knowledge" in TOOL_REGISTRY and not raw_tools
+    ):
+        normalized.add("search_knowledge")
+    if has_ready_documents:
+        normalized.add("search_knowledge")
+    return normalized
 
 
 def build_pipecat_tools_schema(enabled_tools: set[str]) -> Any:

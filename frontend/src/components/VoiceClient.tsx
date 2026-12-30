@@ -17,6 +17,19 @@ export interface VoiceClientProps {
   embedded?: boolean;
 }
 
+function formatNaturalDate(isoDate?: string): string {
+  if (!isoDate) return "";
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(isoDate.trim());
+  if (!m) return isoDate;
+  const dt = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (Number.isNaN(dt.getTime())) return isoDate;
+  return dt.toLocaleDateString("en-IN", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+}
+
 function formatDuration(seconds: number): string {
   const mins = Math.floor(seconds / 60);
   const secs = seconds % 60;
@@ -94,14 +107,13 @@ export default function VoiceClient({
     if (event.evidence_status === "skipped") return null;
     const isExpanded = Boolean(expandedKeys[sourceKey(genId)]);
     const hasSources = event.sources.length > 0;
+    const count = event.sources.length;
     const badgeText =
       event.evidence_status === "insufficient"
         ? "Insufficient evidence"
         : event.evidence_status === "unavailable"
-          ? "Retrieval unavailable"
-          : `Knowledge retrieved · ${event.sources.length} ${
-              event.sources.length === 1 ? "ref" : "refs"
-            }`;
+          ? "Knowledge retrieval unavailable"
+          : `Knowledge retrieved · ${count} ${count === 1 ? "source" : "sources"}`;
     const badgeColor =
       event.evidence_status === "insufficient" ||
       event.evidence_status === "unavailable"
@@ -115,21 +127,25 @@ export default function VoiceClient({
           onClick={() => hasSources && toggleSources(genId)}
           disabled={!hasSources}
           aria-expanded={hasSources ? isExpanded : undefined}
-          className={`inline-flex items-center gap-1.5 self-start rounded-full border px-2.5 py-0.5 text-[11px] font-mono transition-colors ${badgeColor} ${
+          className={`inline-flex items-center gap-2 self-start rounded-xl border px-3 py-1 text-[11px] font-mono transition-colors ${badgeColor} ${
             hasSources ? "hover:opacity-90 cursor-pointer" : "cursor-default"
           }`}
         >
           <span>{badgeText}</span>
+          {typeof event.duration_ms === "number" && (
+            <span className="opacity-70">{Math.round(event.duration_ms)} ms</span>
+          )}
           {hasSources && <span>{isExpanded ? "▾" : "▸"}</span>}
         </button>
         {hasSources && isExpanded && (
-          <ul className="rounded-xl border border-gray-800 bg-gray-900/90 p-2.5 flex flex-col gap-2 text-xs">
+          <ul className="rounded-xl border border-gray-800 bg-gray-900/90 p-3 flex flex-col gap-2.5 text-xs">
             {event.sources.map((src, idx) => (
               <li
-                key={`${genId}-${src.document_id}-${idx}`}
+                key={`${genId}-${src.document_id}-${src.source_id || idx}`}
                 className="border-b border-gray-800/70 last:border-b-0 pb-2 last:pb-0"
               >
                 <p className="font-medium text-gray-200">
+                  {src.source_id ? `[${src.source_id}] ` : `[S${idx + 1}] `}
                   {src.document_title}
                 </p>
                 <p className="text-[11px] text-gray-400 font-mono">
@@ -138,6 +154,8 @@ export default function VoiceClient({
                       ? `Pages ${src.page_start}–${src.page_end}`
                       : `Page ${src.page_start}`
                     : "Page N/A"}
+                  {typeof src.chunk_index === "number" ? ` · Chunk ${src.chunk_index}` : ""}
+                  {src.chunk_type && src.chunk_type !== "text" ? ` · ${src.chunk_type}` : ""}
                   {src.section_title ? ` — ${src.section_title}` : ""}
                 </p>
                 <p className="text-gray-300 mt-1 leading-snug">{src.excerpt}</p>
@@ -152,63 +170,157 @@ export default function VoiceClient({
   const renderToolEvents = (events: ToolExecutionEvent[]) => (
     <div className="mt-1.5 max-w-[85%] flex flex-col gap-1.5">
       {events.map((ev, idx) => {
+        const isAvailability = ev.tool_name === "check_appointment_availability";
         const isCancelReq =
           ev.type === "confirmation_required" &&
           ev.status === "cancellation_confirmation_required";
         const isConfirmReq = ev.type === "confirmation_required" && !isCancelReq;
         const isCancelled =
           ev.type === "confirmation_resolved" && ev.status === "cancelled";
+        const isBookDeclined =
+          ev.type === "confirmation_resolved" && ev.status === "booking_declined";
         const isCancelDeclined =
           ev.type === "confirmation_resolved" &&
           ev.status === "cancellation_declined";
-        const isOutcomeUnknown =
-          ev.status === "outcome_unknown";
+        const isExpired = ev.status === "expired";
+        const isOutcomeUnknown = ev.status === "outcome_unknown";
         const isFailed =
           ev.type === "tool_failed" ||
           ev.status === "failed" ||
           ev.status === "slot_conflict" ||
           ev.status === "slot_unavailable" ||
+          ev.status === "slot_expired" ||
           ev.status === "authorization_failed";
         const isBooked =
           ev.type === "confirmation_resolved" && ev.status === "booked";
-        const cardStyle = isCancelReq || isConfirmReq
-          ? "border-amber-500/40 bg-amber-950/30 text-amber-100"
-          : isFailed || isOutcomeUnknown
-            ? "border-red-500/40 bg-red-950/30 text-red-100"
-            : isCancelled
-              ? "border-sky-500/40 bg-sky-950/30 text-sky-100"
-              : isBooked || isCancelDeclined
-                ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-100"
-                : "border-gray-700 bg-gray-900/90 text-gray-200";
-        const heading = isCancelReq
-          ? "Cancellation approval required"
-          : isConfirmReq
-            ? "Booking confirmation required"
-            : isCancelled
-              ? "Appointment cancelled"
-              : isCancelDeclined
-                ? "Appointment kept"
-                : isOutcomeUnknown
-                  ? "Outcome unverified"
-                  : isBooked
-                    ? "Appointment confirmed"
-                    : ev.tool_display_name;
+        const cardStyle =
+          isCancelReq || isConfirmReq || isExpired
+            ? "border-amber-500/40 bg-amber-950/30 text-amber-100"
+            : isFailed || isOutcomeUnknown
+              ? "border-red-500/40 bg-red-950/30 text-red-100"
+              : isCancelled
+                ? "border-sky-500/40 bg-sky-950/30 text-sky-100"
+                : isBooked || isCancelDeclined
+                  ? "border-emerald-500/40 bg-emerald-950/30 text-emerald-100"
+                  : isBookDeclined
+                    ? "border-gray-700 bg-gray-900/90 text-gray-200"
+                    : "border-gray-700 bg-gray-900/90 text-gray-200";
+        const heading = isAvailability
+          ? "Appointment availability"
+          : isCancelReq
+            ? "Cancellation approval required"
+            : isConfirmReq
+              ? "Booking approval required"
+              : isCancelled
+                ? "Appointment cancelled"
+                : isCancelDeclined
+                  ? "Appointment retained"
+                  : isBookDeclined
+                    ? "Booking declined"
+                    : isExpired
+                      ? "Confirmation expired"
+                      : isOutcomeUnknown
+                        ? "Outcome unverified"
+                        : isBooked
+                          ? "Appointment confirmed"
+                          : isFailed && ev.tool_name === "cancel_appointment"
+                            ? "Cancellation failed"
+                            : isFailed && ev.tool_name === "book_appointment"
+                              ? "Booking failed"
+                              : ev.tool_display_name;
+        const cfm = ev.confirmation;
+        const bk = ev.booking;
+        const ref = bk?.booking_reference || ev.booking_reference || cfm?.booking_reference;
+        const patient = bk?.patient_name || cfm?.patient_name;
+        const service = bk?.service_name || cfm?.service_name;
+        const doctor = bk?.provider_name || cfm?.provider_name;
+        const dateStr = formatNaturalDate(bk?.local_date || cfm?.local_date);
+        const timeStr = bk?.local_time || cfm?.local_time;
+        const statusLabel = isBooked
+          ? "Confirmed"
+          : isCancelled
+            ? "Cancelled"
+            : isCancelReq || isConfirmReq
+              ? "Awaiting your approval"
+              : isBookDeclined
+                ? "Declined"
+                : isCancelDeclined
+                  ? "Retained"
+                  : isExpired
+                    ? "Expired"
+                    : isOutcomeUnknown
+                      ? "Unverified"
+                      : isFailed
+                        ? "Failed"
+                        : null;
+
         return (
           <div
             key={`${ev.tool_call_id ?? ev.type}-${idx}`}
-            className={`rounded-xl border px-3 py-2 text-xs font-mono flex flex-col gap-0.5 ${cardStyle}`}
+            className={`rounded-xl border px-3 py-2.5 text-xs font-mono flex flex-col gap-1 ${cardStyle}`}
           >
-            <span className="font-semibold">{heading}</span>
-            {ev.summary && <span className="text-[11px] opacity-90">{ev.summary}</span>}
-            {ev.booking_reference && !ev.summary?.includes(ev.booking_reference) && (
-              <span className={`text-[11px] ${isCancelled ? "text-sky-300" : "text-emerald-300"}`}>
-                Reference: {ev.booking_reference}
-              </span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold">{heading}</span>
+              {isAvailability && (
+                <span className="text-[10px] opacity-65">Simulated demo inventory</span>
+              )}
+            </div>
+            {isAvailability && (
+              <>
+                <span className="text-[11px] opacity-85">
+                  {ev.slots && ev.slots.length > 0
+                    ? `${ev.slots.length} available ${ev.slots.length === 1 ? "slot" : "slots"}`
+                    : "No slots available"}
+                  {typeof ev.duration_ms === "number" ? ` · ${ev.duration_ms.toFixed(2)} ms` : ""}
+                </span>
+                {ev.slots && ev.slots.length > 0 && (
+                  <ul className="mt-1 list-none pl-0 flex flex-col gap-1.5 border-t border-gray-800/80 pt-1.5">
+                    {ev.slots.map((slot, sIdx) => (
+                      <li key={slot.slot_id} className="text-[11px] leading-snug">
+                        <span className="font-semibold">{sIdx + 1}. {slot.service}</span>
+                        <span className="block opacity-85">{slot.doctor}</span>
+                        <span className="block opacity-75">
+                          {formatNaturalDate(slot.date)} · {slot.start_time}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </>
             )}
-            {typeof ev.duration_ms === "number" && (
-              <span className="text-[10px] opacity-65">
-                Duration: {Math.round(ev.duration_ms)} ms
-              </span>
+            {!isAvailability && (
+              <>
+                {ref && (
+                  <span className={`text-[11px] ${isCancelled ? "text-sky-300" : "text-emerald-300"}`}>
+                    Reference: {ref}
+                  </span>
+                )}
+                {patient && <span className="text-[11px] opacity-90">Patient: {patient}</span>}
+                {service && <span className="text-[11px] opacity-90">Service: {service}</span>}
+                {doctor && <span className="text-[11px] opacity-90">Doctor: {doctor}</span>}
+                {dateStr && !isCancelReq && (
+                  <span className="text-[11px] opacity-90">Date: {dateStr}</span>
+                )}
+                {timeStr && !isCancelReq && (
+                  <span className="text-[11px] opacity-90">Time: {timeStr}</span>
+                )}
+                {isCancelReq && (dateStr || timeStr) && (
+                  <span className="text-[11px] opacity-90">
+                    Date and time: {[dateStr, timeStr].filter(Boolean).join(" · ")}
+                  </span>
+                )}
+                {!patient && !service && !doctor && ev.summary && (
+                  <span className="text-[11px] opacity-90">{ev.summary}</span>
+                )}
+                {statusLabel && (
+                  <span className="text-[11px] opacity-80">Status: {statusLabel}</span>
+                )}
+                {typeof ev.duration_ms === "number" && (
+                  <span className="text-[10px] opacity-65">
+                    Execution duration: {Math.round(ev.duration_ms)} ms
+                  </span>
+                )}
+              </>
             )}
           </div>
         );
@@ -447,7 +559,15 @@ export default function VoiceClient({
                 typeof entry.generationId === "number" &&
                 toolsByGeneration[entry.generationId] &&
                 toolsByGeneration[entry.generationId].length > 0 &&
-                renderToolEvents(toolsByGeneration[entry.generationId])}
+                (() => {
+                  const hasKnowledgeCard = Boolean(knowledgeByGeneration[entry.generationId]);
+                  const visibleEvents = hasKnowledgeCard
+                    ? toolsByGeneration[entry.generationId].filter(
+                        (ev) => ev.tool_name !== "search_knowledge",
+                      )
+                    : toolsByGeneration[entry.generationId];
+                  return visibleEvents.length > 0 ? renderToolEvents(visibleEvents) : null;
+                })()}
               {entry.role === "assistant" &&
                 typeof entry.generationId === "number" &&
                 knowledgeByGeneration[entry.generationId] &&

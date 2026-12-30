@@ -160,6 +160,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         application.state.embedder = embedder
         application.state.ingestion_coordinator = ingestion_coordinator
         application.state.retriever = retriever
+        from app.tools.appointment_simulator import get_appointment_simulator
+
+        application.state.appointment_simulator = get_appointment_simulator()
         telemetry_tracker = TelemetryTaskTracker(
             max_concurrent=cfg.telemetry_max_pending_finalizations,
         )

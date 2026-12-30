@@ -71,6 +71,120 @@ def strip_thinking_tags(text: str) -> str:
     return _THINK_TAG_RE.sub("", text)
 
 
+def _parse_reset_duration_seconds(raw: Any, *, max_seconds: float = 300.0) -> float | None:
+    """Parse numeric seconds or Groq-style reset strings (e.g. '2.5s', '1m30s', '250ms')."""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    try:
+        val = float(text)
+        if val <= 0 or val != val:
+            return None
+        return min(val, max_seconds)
+    except (TypeError, ValueError):
+        pass
+    total = 0.0
+    matched = False
+    for num_str, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", text):
+        matched = True
+        num = float(num_str)
+        if unit == "ms":
+            total += num / 1000.0
+        elif unit == "s":
+            total += num
+        elif unit == "m":
+            total += num * 60.0
+        elif unit == "h":
+            total += num * 3600.0
+    if not matched or total <= 0 or total != total:
+        return None
+    return min(total, max_seconds)
+
+
+def _header_int(headers: Any, name: str) -> int | None:
+    raw = headers.get(name)
+    if raw is None:
+        return None
+    try:
+        val = int(str(raw).strip())
+        return val if val >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_rate_limit_diagnostics(
+    exc: BaseException,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Extract allowlisted HTTP 429 quota headers without logging bodies, PII, or secrets."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    lower_headers: dict[str, Any] = {}
+    if headers is not None:
+        try:
+            for k, v in headers.items():
+                lower_headers[str(k).lower()] = v
+        except Exception:
+            pass
+
+    retry_after = parse_retry_after_seconds(exc)
+    limit_req = _header_int(lower_headers, "x-ratelimit-limit-requests")
+    rem_req = _header_int(lower_headers, "x-ratelimit-remaining-requests")
+    reset_req_raw = lower_headers.get("x-ratelimit-reset-requests")
+    reset_req_s = _parse_reset_duration_seconds(reset_req_raw)
+    limit_tok = _header_int(lower_headers, "x-ratelimit-limit-tokens")
+    rem_tok = _header_int(lower_headers, "x-ratelimit-remaining-tokens")
+    reset_tok_raw = lower_headers.get("x-ratelimit-reset-tokens")
+    reset_tok_s = _parse_reset_duration_seconds(reset_tok_raw)
+
+    # Infer category strictly from observed header/code evidence; never guess.
+    raw_msg_lower = str(exc).lower()
+    if "per day" in raw_msg_lower or "rpd" in raw_msg_lower or "daily" in raw_msg_lower:
+        category = "daily_quota"
+    elif rem_req == 0 and (rem_tok is None or rem_tok > 0):
+        category = "requests_per_minute"
+    elif rem_tok == 0:
+        category = "tokens_per_minute"
+    elif "capacity" in raw_msg_lower or "overloaded" in raw_msg_lower:
+        category = "temporary_capacity"
+    else:
+        category = "unknown"
+
+    details: dict[str, Any] = {"rate_limit_category": category}
+    if provider:
+        details["effective_provider"] = provider
+    if model:
+        details["effective_model"] = model
+    if retry_after is not None:
+        details["retry_after_seconds"] = round(retry_after, 3)
+    if limit_req is not None:
+        details["ratelimit_limit_requests"] = limit_req
+    if rem_req is not None:
+        details["ratelimit_remaining_requests"] = rem_req
+    if reset_req_s is not None:
+        details["ratelimit_reset_requests_seconds"] = round(reset_req_s, 3)
+    if limit_tok is not None:
+        details["ratelimit_limit_tokens"] = limit_tok
+    if rem_tok is not None:
+        details["ratelimit_remaining_tokens"] = rem_tok
+    if reset_tok_s is not None:
+        details["ratelimit_reset_tokens_seconds"] = round(reset_tok_s, 3)
+
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        usage = body.get("usage")
+        if isinstance(usage, dict):
+            for ukey in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                uval = usage.get(ukey)
+                if isinstance(uval, int) and uval >= 0:
+                    details[f"reported_{ukey}"] = uval
+    return details
+
+
 def parse_retry_after_seconds(exc: BaseException, *, max_seconds: float = 300.0) -> float | None:
     """Extract and clamp numeric ``Retry-After`` seconds from an HTTP error."""
     resp = getattr(exc, "response", None)
@@ -99,6 +213,138 @@ class ClassifiedLLMError:
     scope: ErrorScope
     cooldown_seconds: float | None = None
     status_code: int | None = None
+    retry_after_enforced: bool = False
+
+
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:/\-]{1,80}$")
+
+
+def _safe_token(value: Any, *, max_len: int = 80) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or len(s) > max_len or not _SAFE_TOKEN_RE.match(s):
+        return None
+    return s
+
+
+def _classify_validation_category(raw_msg_lower: str) -> str:
+    """Map provider HTTP 400 text to an allowlisted category without exposing raw text."""
+    if "thought_signature" in raw_msg_lower or "thoughtsignature" in raw_msg_lower:
+        return "thought_signature_missing"
+    if (
+        "function call turn" in raw_msg_lower
+        or "after a user turn" in raw_msg_lower
+        or "after a function response" in raw_msg_lower
+        or "requests must end with" in raw_msg_lower
+        or "must end with a user" in raw_msg_lower
+        or ("model turn" in raw_msg_lower and "end" in raw_msg_lower)
+        or "user or function" in raw_msg_lower
+        or ("tool_call" in raw_msg_lower and "order" in raw_msg_lower)
+        or ("role" in raw_msg_lower and ("alternate" in raw_msg_lower or "sequence" in raw_msg_lower))
+    ):
+        return "turn_order_invalid"
+    if "reasoning_effort" in raw_msg_lower or "reasoning effort" in raw_msg_lower or "thinking" in raw_msg_lower:
+        return "reasoning_param_unsupported"
+    if (
+        "tool_choice" in raw_msg_lower
+        or "function_declaration" in raw_msg_lower
+        or "function declaration" in raw_msg_lower
+        or ("schema" in raw_msg_lower and ("tool" in raw_msg_lower or "parameter" in raw_msg_lower))
+    ):
+        return "tool_schema_invalid"
+    if "context length" in raw_msg_lower or "maximum context" in raw_msg_lower or "token limit" in raw_msg_lower:
+        return "context_length_exceeded"
+    if "api key" in raw_msg_lower or "unauthorized" in raw_msg_lower:
+        return "auth_invalid"
+    if "model" in raw_msg_lower and ("not found" in raw_msg_lower or "unsupported" in raw_msg_lower):
+        return "model_invalid"
+    if "content" in raw_msg_lower and ("invalid" in raw_msg_lower or "missing" in raw_msg_lower or "empty" in raw_msg_lower):
+        return "content_format_invalid"
+    return "unknown_validation_error"
+
+
+_PROVIDER_SPECIFIC_400_CATEGORIES = frozenset(
+    {
+        "thought_signature_missing",
+        "turn_order_invalid",
+        "reasoning_param_unsupported",
+        "tool_schema_invalid",
+        "content_format_invalid",
+    }
+)
+
+
+def extract_safe_provider_error_details(exc: BaseException) -> dict[str, Any]:
+    """Extract sanitized allowlisted error metadata from an OpenAI-compatible exception.
+
+    Never returns raw exception messages, request/response bodies, transcripts,
+    user data, tool arguments, credentials, or thought signatures.
+    """
+    status = getattr(exc, "status_code", None)
+    resp = getattr(exc, "response", None)
+    if status is None and resp is not None:
+        status = getattr(resp, "status_code", None)
+
+    body = getattr(exc, "body", None)
+    err_obj: dict[str, Any] | None = None
+    if isinstance(body, dict):
+        nested = body.get("error")
+        err_obj = nested if isinstance(nested, dict) else body
+    elif isinstance(body, list) and body and isinstance(body[0], dict):
+        # Gemini OpenAI-compatible errors sometimes arrive as a single-element JSON list.
+        first = body[0]
+        nested = first.get("error")
+        err_obj = nested if isinstance(nested, dict) else first
+
+    raw_msg_parts: list[str] = [str(exc)]
+    if isinstance(err_obj, dict) and isinstance(err_obj.get("message"), str):
+        raw_msg_parts.append(err_obj["message"])
+    validation_category = _classify_validation_category(" ".join(raw_msg_parts).lower())
+
+    provider_error_code = _safe_token(
+        (err_obj.get("code") if isinstance(err_obj, dict) else None)
+        or getattr(exc, "code", None),
+        max_len=64,
+    )
+    provider_error_type = _safe_token(
+        (err_obj.get("type") if isinstance(err_obj, dict) else None)
+        or getattr(exc, "type", None),
+        max_len=64,
+    )
+    invalid_param = _safe_token(
+        (err_obj.get("param") if isinstance(err_obj, dict) else None)
+        or getattr(exc, "param", None),
+        max_len=64,
+    )
+    if not provider_error_code and isinstance(err_obj, dict):
+        # Gemini OpenAI-compat sometimes returns Google RPC status strings like INVALID_ARGUMENT.
+        provider_error_code = _safe_token(err_obj.get("status"), max_len=64)
+
+    request_id: str | None = None
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers is not None:
+        for hdr in ("x-request-id", "x-goog-request-id", "cf-ray", "openai-request-id"):
+            val = headers.get(hdr)
+            safe_val = _safe_token(val, max_len=80)
+            if safe_val:
+                request_id = safe_val
+                break
+
+    details: dict[str, Any] = {
+        "validation_category": validation_category,
+    }
+    if isinstance(status, int):
+        details["status_code"] = status
+    if provider_error_code:
+        details["provider_error_code"] = provider_error_code
+    if provider_error_type:
+        details["provider_error_type"] = provider_error_type
+    if invalid_param:
+        details["invalid_param"] = invalid_param
+    if request_id:
+        details["request_id"] = request_id
+    return details
 
 
 def classify_llm_error(
@@ -116,11 +362,12 @@ def classify_llm_error(
     raw_msg = str(exc).lower()
 
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)) or "timeout" in exc_name or "timed out" in raw_msg:
+        # Short cooldown for a single slow response so latency jitter never locks out a provider.
         return ClassifiedLLMError(
             code="provider_timeout",
             retryable_failover=True,
             scope="model",
-            cooldown_seconds=min(15.0, max_cooldown_seconds),
+            cooldown_seconds=min(4.0, max_cooldown_seconds),
             status_code=status if isinstance(status, int) else None,
         )
 
@@ -144,13 +391,29 @@ def classify_llm_error(
 
     if status == 429 or "ratelimit" in exc_name or "rate limit" in raw_msg or "quota" in raw_msg:
         retry_after = parse_retry_after_seconds(exc, max_seconds=max_cooldown_seconds)
-        cooldown = retry_after if retry_after is not None else min(default_cooldown_seconds, max_cooldown_seconds)
+        enforced = retry_after is not None
+        if retry_after is not None:
+            cooldown = retry_after
+        else:
+            rl_diag = extract_rate_limit_diagnostics(exc)
+            reset_tok = rl_diag.get("ratelimit_reset_tokens_seconds")
+            reset_req = rl_diag.get("ratelimit_reset_requests_seconds")
+            reset_hint = max(
+                (v for v in (reset_tok, reset_req) if isinstance(v, (int, float)) and v > 0),
+                default=None,
+            )
+            if reset_hint is not None:
+                cooldown = min(max(1.0, float(reset_hint)), max_cooldown_seconds)
+                enforced = True
+            else:
+                cooldown = min(default_cooldown_seconds, max_cooldown_seconds)
         return ClassifiedLLMError(
             code="provider_rate_limited",
             retryable_failover=True,
             scope="model",
             cooldown_seconds=cooldown,
             status_code=429,
+            retry_after_enforced=enforced,
         )
 
     if isinstance(status, int) and status in (500, 502, 503, 504):
@@ -174,6 +437,27 @@ def classify_llm_error(
         )
 
     if status == 400:
+        details = extract_safe_provider_error_details(exc)
+        category = str(details.get("validation_category") or "unknown_validation_error")
+        if category in _PROVIDER_SPECIFIC_400_CATEGORIES:
+            # Provider-specific request incompatibility (e.g. Gemini thought_signature,
+            # turn-ordering, or reasoning parameter) can safely fail over to another
+            # provider with a freshly reconstructed compatible request.
+            scope: ErrorScope = (
+                "model" if category == "reasoning_param_unsupported" else "none"
+            )
+            cooldown = (
+                min(30.0, max_cooldown_seconds)
+                if scope == "model"
+                else None
+            )
+            return ClassifiedLLMError(
+                code="provider_incompatible_request",
+                retryable_failover=True,
+                scope=scope,
+                cooldown_seconds=cooldown,
+                status_code=400,
+            )
         return ClassifiedLLMError(
             code="provider_bad_request",
             retryable_failover=False,
@@ -197,7 +481,13 @@ class _HealthEntry:
     reason: str | None = None
     failure_count: int = 0
     probe_in_flight: bool = False
+    retry_after_enforced: bool = False
     recent_ttft_ms: list[float] = field(default_factory=list)
+
+
+_SOFT_LATENCY_COOLDOWN_REASONS = frozenset(
+    {"first_token_timeout", "provider_timeout", "empty_llm_response"}
+)
 
 
 MAX_RECENT_LATENCY_SAMPLES = 5
@@ -292,6 +582,7 @@ class ProviderHealthRegistry:
         scope: ErrorScope,
         reason: str,
         cooldown_seconds: float | None,
+        retry_after_enforced: bool = False,
     ) -> None:
         now = self._clock()
         prov = self._providers.get(provider)
@@ -313,8 +604,35 @@ class ProviderHealthRegistry:
 
         entry.failure_count += 1
         entry.reason = reason
+        entry.retry_after_enforced = bool(retry_after_enforced)
         entry.cooldown_until = max(entry.cooldown_until, now + cooldown_seconds)
         entry.probe_in_flight = False
+
+    def select_earliest_latency_recovery(
+        self,
+        targets: list[Any],
+    ) -> tuple[Any, str, float] | None:
+        """Pick the soonest-eligible soft-latency-cooled target when all providers are skipped.
+
+        Never returns a provider under ``Retry-After``, ``provider_rate_limited``,
+        authentication failure, or invalid model cooldown.
+        """
+        now = self._clock()
+        candidates: list[tuple[float, Any, str]] = []
+        for tgt in targets:
+            prov = self._providers.get(tgt.provider)
+            if prov is not None and prov.cooldown_until > now:
+                continue
+            mod = self._models.get((tgt.provider, tgt.model))
+            if mod is None or mod.probe_in_flight or mod.retry_after_enforced:
+                continue
+            if mod.reason in _SOFT_LATENCY_COOLDOWN_REASONS:
+                candidates.append((max(0.0, mod.cooldown_until - now), tgt, mod.reason))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        rem_s, tgt, reason = candidates[0]
+        return tgt, reason, round(rem_s, 3)
 
     def release_probe(self, provider: str, model: str) -> None:
         """Clear half-open probe lock when a request is cancelled before completion."""
@@ -451,11 +769,13 @@ def _extract_thought_signature(tool_call_delta: Any) -> str | None:
 def _summarize_tool_exchange_as_text(
     assistant_msg: dict[str, Any],
     tool_msgs: list[dict[str, Any]],
+    *,
+    preserve_full_tool_result: bool = False,
 ) -> str:
     """Flatten an unsigned/incomplete tool exchange into safe plain assistant text.
 
-    Used when sending history that originated on Groq (no Gemini ``thought_signature``)
-    back to Gemini so Gemini never rejects the request with HTTP 400.
+    Used when sending history that originated on Groq/Cloudflare (no Gemini
+    ``thought_signature``) back to Gemini so Gemini never rejects the request with HTTP 400.
     """
     parts: list[str] = []
     content = assistant_msg.get("content")
@@ -464,14 +784,28 @@ def _summarize_tool_exchange_as_text(
     for tmsg in tool_msgs:
         t_content = tmsg.get("content")
         if isinstance(t_content, str) and t_content.strip():
-            # Keep compact factual summary without raw JSON brackets.
+            # Preserve complete content for active/trailing continuations; cap older history.
             snippet = t_content.strip()
-            if len(snippet) > 600:
+            if not preserve_full_tool_result and len(snippet) > 600:
                 snippet = snippet[:597] + "..."
             parts.append(f"[Previous tool result] {snippet}")
     if not parts:
         parts.append("[Previous tool lookup completed]")
     return "\n".join(parts)
+
+
+def _format_trailing_tool_results_for_gemini(tool_msgs: list[dict[str, Any]]) -> str:
+    """Format a completed trailing cross-provider tool result as a Gemini user continuation."""
+    parts: list[str] = []
+    for tmsg in tool_msgs:
+        t_content = tmsg.get("content")
+        if isinstance(t_content, str) and t_content.strip():
+            parts.append(t_content.strip())
+    body = "\n\n".join(parts) if parts else "Tool lookup completed."
+    return (
+        "[Tool result for the current request — respond to the user using only this verified information]\n"
+        f"{body}"
+    )
 
 
 def describe_messages_structure(
@@ -568,6 +902,9 @@ def sanitize_messages_for_provider(
         "incomplete_tc_converted": 0,
         "orphan_tool_dropped": 0,
         "empty_msg_dropped": 0,
+        "leading_tc_converted": 0,
+        "consecutive_merged": 0,
+        "trailing_tool_result_preserved": False,
     }
 
     i = 0
@@ -660,14 +997,65 @@ def sanitize_messages_for_provider(
 
             if provider == "gemini" and not all_signed_for_gemini:
                 stats["unsigned_tc_converted"] += 1
-                out.append(
-                    {
-                        "role": "assistant",
-                        "content": _summarize_tool_exchange_as_text(msg, matched_tools),
-                    }
-                )
+                is_trailing_exchange = j >= n
+                if is_trailing_exchange:
+                    # Gemini must not receive a trailing assistant-only turn on a tool
+                    # continuation. Keep any spoken assistant text as assistant and pass
+                    # the complete verified tool result as a trailing user continuation.
+                    asst_text = msg.get("content")
+                    if isinstance(asst_text, str) and asst_text.strip():
+                        cleaned_asst = asst_text.strip()
+                        if (
+                            out
+                            and out[-1].get("role") == "assistant"
+                            and not out[-1].get("tool_calls")
+                            and isinstance(out[-1].get("content"), str)
+                        ):
+                            merged_prev = dict(out[-1])
+                            merged_prev["content"] = f"{out[-1]['content'].strip()}\n{cleaned_asst}"
+                            out[-1] = merged_prev
+                            stats["consecutive_merged"] += 1
+                        else:
+                            out.append({"role": "assistant", "content": cleaned_asst})
+                    user_text = _format_trailing_tool_results_for_gemini(matched_tools)
+                    if (
+                        out
+                        and out[-1].get("role") == "user"
+                        and isinstance(out[-1].get("content"), str)
+                    ):
+                        merged_prev = dict(out[-1])
+                        merged_prev["content"] = f"{out[-1]['content'].strip()}\n{user_text}"
+                        out[-1] = merged_prev
+                        stats["consecutive_merged"] += 1
+                    else:
+                        out.append({"role": "user", "content": user_text})
+                    stats["trailing_tool_result_preserved"] = True
+                else:
+                    out.append(
+                        {
+                            "role": "assistant",
+                            "content": _summarize_tool_exchange_as_text(msg, matched_tools),
+                        }
+                    )
                 i = j
                 continue
+
+            # Gemini requires function-call turns to immediately follow a user or tool turn.
+            if provider == "gemini":
+                prev_non_sys = next(
+                    (m for m in reversed(out) if m.get("role") != "system"),
+                    None,
+                )
+                if prev_non_sys is None:
+                    stats["leading_tc_converted"] += 1
+                    out.append(
+                        {
+                            "role": "assistant",
+                            "content": _summarize_tool_exchange_as_text(msg, matched_tools),
+                        }
+                    )
+                    i = j
+                    continue
 
             new_msg = {
                 k: v
@@ -678,8 +1066,24 @@ def sanitize_messages_for_provider(
             # Omit empty string content on assistant tool_calls messages to avoid provider 400s.
             if isinstance(new_msg.get("content"), str) and not new_msg["content"].strip():
                 new_msg.pop("content", None)
+
+            # Gemini forbids assistant(text) -> assistant(tool_calls); merge prior plain
+            # assistant text into the tool_calls message so it follows user/tool directly.
+            if (
+                provider == "gemini"
+                and out
+                and out[-1].get("role") == "assistant"
+                and not out[-1].get("tool_calls")
+            ):
+                prev_text = str(out[-1].get("content") or "").strip()
+                cur_text = str(new_msg.get("content") or "").strip()
+                if prev_text:
+                    new_msg["content"] = f"{prev_text}\n{cur_text}" if cur_text else prev_text
+                out.pop()
+                stats["consecutive_merged"] += 1
+
             out.append(new_msg)
-            out.extend(matched_tools)
+            out.extend(copy.deepcopy(tm) for tm in matched_tools)
             i = j
             continue
 
@@ -693,15 +1097,30 @@ def sanitize_messages_for_provider(
             continue
 
         if role == "assistant" and ("reasoning_content" in msg or "reasoning" in msg):
-            out.append(
-                {
-                    k: v
-                    for k, v in msg.items()
-                    if k not in ("reasoning_content", "reasoning")
-                }
-            )
+            cleaned_msg: dict[str, Any] = {
+                k: v
+                for k, v in msg.items()
+                if k not in ("reasoning_content", "reasoning")
+            }
         else:
-            out.append(msg)
+            cleaned_msg = dict(msg)
+
+        # Gemini prefers strict turn alternation; coalesce consecutive plain user/assistant turns.
+        if (
+            provider == "gemini"
+            and role in ("user", "assistant")
+            and out
+            and out[-1].get("role") == role
+            and not out[-1].get("tool_calls")
+            and isinstance(out[-1].get("content"), str)
+            and isinstance(cleaned_msg.get("content"), str)
+        ):
+            merged_prev = dict(out[-1])
+            merged_prev["content"] = f"{out[-1]['content'].strip()}\n{cleaned_msg['content'].strip()}"
+            out[-1] = merged_prev
+            stats["consecutive_merged"] += 1
+        else:
+            out.append(cleaned_msg)
         i += 1
 
     stats["output_msg_count"] = len(out)
@@ -728,6 +1147,16 @@ def prepare_messages_for_provider(
 class _ProviderClientEntry:
     http_client: httpx.AsyncClient
     client: AsyncOpenAI
+
+
+@dataclass(slots=True)
+class _TurnToolAffinity:
+    turn_id: int
+    provider: str
+    model: str
+    source_generation_id: int | None
+    tool_call_ids: set[str] = field(default_factory=set)
+    tool_execution_count: int = 0
 
 
 class ResilientLLMService(LLMService[OpenAILLMAdapter]):
@@ -804,11 +1233,65 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         self._active_model: str = targets[0].model
         # Per-turn cumulative LLM waiting deadlines (bounded dict).
         self._turn_deadlines: dict[int, float] = {}
+        # Per-turn active tool-calling provider affinity (bounded dict, cleared on turn end).
+        self._turn_tool_affinity: dict[int, _TurnToolAffinity] = {}
+        # Tracks last sanitized message diagnostics without changing _build_params return type.
+        self._last_sanitized_diag: dict[str, Any] = {}
         # Tracks generations where the LLM already emitted spoken text alongside tool_calls
         # so the delayed tool acknowledgement never speaks a duplicate message.
         self._inline_ack_generations: set[int] = set()
         self._last_turn_id: int | None = None
         self._last_gen_id: int | None = None
+
+    def release_turn_affinity(self, turn_id: int | None) -> None:
+        """Clear active tool-calling provider affinity for ``turn_id``."""
+        if turn_id is not None:
+            self._turn_tool_affinity.pop(turn_id, None)
+
+    def _record_tool_affinity(
+        self,
+        turn_id: int | None,
+        *,
+        provider: str,
+        model: str,
+        source_generation_id: int | None,
+        tool_call_ids: list[str],
+    ) -> None:
+        if turn_id is None:
+            return
+        existing = self._turn_tool_affinity.get(turn_id)
+        if existing is not None:
+            existing.provider = provider
+            existing.model = model
+            existing.source_generation_id = source_generation_id
+            existing.tool_call_ids.update(tid for tid in tool_call_ids if tid)
+            existing.tool_execution_count += len(tool_call_ids)
+            return
+        if len(self._turn_tool_affinity) > 64:
+            self._turn_tool_affinity.pop(next(iter(self._turn_tool_affinity)), None)
+        self._turn_tool_affinity[turn_id] = _TurnToolAffinity(
+            turn_id=turn_id,
+            provider=provider,
+            model=model,
+            source_generation_id=source_generation_id,
+            tool_call_ids={tid for tid in tool_call_ids if tid},
+            tool_execution_count=len(tool_call_ids),
+        )
+
+    def _has_preserved_tool_result(
+        self,
+        messages: list[dict[str, Any]],
+        diag: dict[str, Any],
+        affinity: _TurnToolAffinity | None,
+    ) -> bool:
+        if diag.get("trailing_tool_result_preserved"):
+            return True
+        expected_ids = affinity.tool_call_ids if affinity is not None else set()
+        for msg in messages:
+            if msg.get("role") == "tool":
+                if not expected_ids or msg.get("tool_call_id") in expected_ids:
+                    return True
+        return False
 
     def has_inline_tool_ack(self, generation_id: int | None) -> bool:
         """Return True if this generation already emitted spoken text before calling a tool."""
@@ -870,6 +1353,8 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         self._thought_signatures.clear()
         self._thought_signature_models.clear()
         self._turn_deadlines.clear()
+        self._turn_tool_affinity.clear()
+        self._last_sanitized_diag.clear()
         self._inline_ack_generations.clear()
         entries = list(self._clients.values())
         self._clients.clear()
@@ -927,11 +1412,14 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                 thought_signature_models=self._thought_signature_models,
             )
             params["messages"] = sanitized_msgs
+            self._last_sanitized_diag = diag
             if (
                 diag["unsigned_tc_converted"]
                 or diag["incomplete_tc_converted"]
                 or diag["orphan_tool_dropped"]
                 or diag["empty_msg_dropped"]
+                or diag["leading_tc_converted"]
+                or diag["consecutive_merged"]
             ):
                 logger.info(
                     "llm_history_sanitized",
@@ -940,6 +1428,8 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                         **diag,
                     },
                 )
+        else:
+            self._last_sanitized_diag = {}
         if invocation_params.get("tools"):
             params["tools"] = invocation_params["tools"]
         if invocation_params.get("tool_choice") is not None:
@@ -982,6 +1472,7 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         generation_id: int | None,
         reason: str,
         error_code: str,
+        zero_attempts: bool = False,
     ) -> None:
         was_cancelled = self._is_generation_cancelled(generation_id)
         if self._session_metrics is not None and generation_id is not None:
@@ -1012,12 +1503,13 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         )
 
         # Speak one deterministic apology via TTS without calling an LLM (deduplicated).
-        # Allocate a dedicated announcement generation so the failed LLM generation stays
-        # ``failed`` while Deepgram TTS audio has valid ownership and a pending FIFO slot.
+        # Use a shorter floor (5s) when zero providers were attempted so a committed user
+        # turn is not left silently unanswered across cooldown windows.
         now = time.monotonic()
+        dedup_window = 5.0 if zero_attempts else FALLBACK_SPEECH_DEDUP_SECONDS
         should_speak = (
             self._last_fallback_speech_at is None
-            or (now - self._last_fallback_speech_at) >= FALLBACK_SPEECH_DEDUP_SECONDS
+            or (now - self._last_fallback_speech_at) >= dedup_window
         )
         if should_speak and not was_cancelled:
             self._last_fallback_speech_at = now
@@ -1061,25 +1553,41 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         if callable(fn):
             fn(gen_id, **kwargs)
 
-    def _ordered_targets(self) -> list[LLMTarget]:
-        if self._failover_strategy != "health_aware" or len(self._targets) <= 1:
-            return list(self._targets)
-        # Keep primary first when healthy & reasonably fast; otherwise promote
-        # the fastest healthy target without making parallel quota-wasting calls.
-        primary = self._targets[0]
-        p_lat = self._health.recent_latency_ms(primary.provider, primary.model)
-        if not self._health.is_cooling_down(primary.provider, primary.model) and (
-            p_lat is None or p_lat < self._first_content_timeout_seconds * 850.0
-        ):
-            return list(self._targets)
+    def _ordered_targets(
+        self,
+        *,
+        preferred_target: tuple[str, str] | None = None,
+    ) -> list[LLMTarget]:
+        base = list(self._targets)
+        if self._failover_strategy == "health_aware" and len(base) > 1:
+            # Keep primary first when healthy & reasonably fast; otherwise promote
+            # the fastest healthy target without making parallel quota-wasting calls.
+            primary = base[0]
+            p_lat = self._health.recent_latency_ms(primary.provider, primary.model)
+            if self._health.is_cooling_down(primary.provider, primary.model) or (
+                p_lat is not None and p_lat >= self._first_content_timeout_seconds * 850.0
+            ):
+                def _sort_key(item: tuple[int, LLMTarget]) -> tuple[int, float, int]:
+                    idx, tgt = item
+                    cooling = 1 if self._health.is_cooling_down(tgt.provider, tgt.model) else 0
+                    lat = self._health.recent_latency_ms(tgt.provider, tgt.model)
+                    return (cooling, lat if lat is not None else 1500.0, idx)
 
-        def _sort_key(item: tuple[int, LLMTarget]) -> tuple[int, float, int]:
-            idx, tgt = item
-            cooling = 1 if self._health.is_cooling_down(tgt.provider, tgt.model) else 0
-            lat = self._health.recent_latency_ms(tgt.provider, tgt.model)
-            return (cooling, lat if lat is not None else 1500.0, idx)
+                base = [tgt for _, tgt in sorted(enumerate(base), key=_sort_key)]
 
-        return [tgt for _, tgt in sorted(enumerate(self._targets), key=_sort_key)]
+        if preferred_target is not None:
+            pref_provider, pref_model = preferred_target
+            pinned = [
+                t for t in base if t.provider == pref_provider and t.model == pref_model
+            ]
+            if pinned:
+                rest = [
+                    t
+                    for t in base
+                    if not (t.provider == pref_provider and t.model == pref_model)
+                ]
+                return pinned + rest
+        return base
 
     async def _run_with_failover(
         self,
@@ -1087,8 +1595,19 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         *,
         turn_id: int | None,
         gen_id: int | None,
+        is_tool_continuation: bool = False,
+        affinity: _TurnToolAffinity | None = None,
     ) -> None:
-        ordered_targets = self._ordered_targets()
+        preferred_target = (
+            (affinity.provider, affinity.model)
+            if is_tool_continuation and affinity is not None
+            else None
+        )
+        ordered_targets = self._ordered_targets(preferred_target=preferred_target)
+        originating_provider = affinity.provider if affinity is not None else None
+        originating_model = affinity.model if affinity is not None else None
+        originating_gen_id = affinity.source_generation_id if affinity is not None else None
+        tool_execution_count = affinity.tool_execution_count if affinity is not None else 0
         primary = self._targets[0]
         failover_start = time.monotonic()
         deadline = self._get_turn_deadline(turn_id, failover_start)
@@ -1132,8 +1651,16 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                 elif hasattr(stream, "aclose"):
                     await stream.aclose()
 
-        for idx, target in enumerate(ordered_targets):
+        candidate_queue: list[tuple[int, LLMTarget, bool]] = [
+            (idx, target, False) for idx, target in enumerate(ordered_targets)
+        ]
+        used_latency_recovery = False
+        q_pos = 0
+        while q_pos < len(candidate_queue):
+            idx, target, is_recovery_probe = candidate_queue[q_pos]
+            q_pos += 1
             if self._is_generation_cancelled(gen_id):
+                self.release_turn_affinity(turn_id)
                 return
 
             now = time.monotonic()
@@ -1151,23 +1678,49 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                 terminal_reason = "first_content_budget_exhausted"
                 break
 
-            allowed, skip_reason = self._health.try_acquire(target.provider, target.model)
-            if not allowed:
-                last_error_code = skip_reason or "cooldown"
-                last_fallback_reason = skip_reason or "cooldown"
-                fallback_count += 1
-                logger.info(
-                    "llm_target_skipped_cooldown",
-                    extra={
-                        "session_id": self._session_id,
-                        "turn_id": turn_id,
-                        "generation_id": gen_id,
-                        "provider": target.provider,
-                        "model": target.model,
-                        "reason": last_fallback_reason,
-                    },
-                )
-                continue
+            if not is_recovery_probe:
+                allowed, skip_reason = self._health.try_acquire(target.provider, target.model)
+                if not allowed:
+                    last_error_code = skip_reason or "cooldown"
+                    last_fallback_reason = skip_reason or "cooldown"
+                    fallback_count += 1
+                    logger.info(
+                        "llm_target_skipped_cooldown",
+                        extra={
+                            "session_id": self._session_id,
+                            "turn_id": turn_id,
+                            "generation_id": gen_id,
+                            "provider": target.provider,
+                            "model": target.model,
+                            "reason": last_fallback_reason,
+                        },
+                    )
+                    # If every target was skipped due to cooldown, consider one bounded
+                    # probe of the earliest soft-latency-cooled target (never Retry-After).
+                    if (
+                        q_pos >= len(candidate_queue)
+                        and attempt_count == 0
+                        and not used_latency_recovery
+                        and remaining_budget > 0.5
+                    ):
+                        rec_pick = self._health.select_earliest_latency_recovery(ordered_targets)
+                        if rec_pick is not None:
+                            rec_target, rec_reason, rec_rem_s = rec_pick
+                            used_latency_recovery = True
+                            logger.info(
+                                "llm_cooldown_recovery_probe",
+                                extra={
+                                    "session_id": self._session_id,
+                                    "turn_id": turn_id,
+                                    "generation_id": gen_id,
+                                    "provider": rec_target.provider,
+                                    "model": rec_target.model,
+                                    "reason": rec_reason,
+                                    "remaining_cooldown_s": rec_rem_s,
+                                },
+                            )
+                            candidate_queue.append((0, rec_target, True))
+                    continue
 
             attempt_count += 1
             attempt_start = time.monotonic()
@@ -1187,6 +1740,51 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                 first_content_timeout = min(self._first_content_timeout_seconds, attempt_timeout)
             first_content_deadline = attempt_start + first_content_timeout
             params = self._build_params(target, invocation_params)
+            available_tool_names = [
+                str(t.get("function", {}).get("name"))
+                for t in (params.get("tools") or [])
+                if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+            ]
+            history_message_count = len(params.get("messages") or [])
+            if self._session_metrics is not None and callable(getattr(self._session_metrics, "log_event", None)):
+                if is_tool_continuation and affinity is not None:
+                    affinity_preserved = (
+                        target.provider == originating_provider
+                        and target.model == originating_model
+                    )
+                    sanitized_msgs = (
+                        params.get("messages")
+                        if isinstance(params.get("messages"), list)
+                        else []
+                    )
+                    tool_result_preserved = self._has_preserved_tool_result(
+                        sanitized_msgs,
+                        self._last_sanitized_diag,
+                        affinity,
+                    )
+                    self._session_metrics.log_event(
+                        "tool_continuation_provider_selected",
+                        turn_id=turn_id,
+                        source_generation_id=originating_gen_id,
+                        continuation_generation_id=gen_id,
+                        originating_provider=originating_provider,
+                        originating_model=originating_model,
+                        continuation_provider=target.provider,
+                        continuation_model=target.model,
+                        provider_affinity_preserved=affinity_preserved,
+                        provider_switch_reason=(None if affinity_preserved else last_fallback_reason),
+                        tool_result_preserved=tool_result_preserved,
+                        tool_execution_count=tool_execution_count,
+                    )
+                self._session_metrics.log_event(
+                    "llm_request_prepared",
+                    turn_id=turn_id,
+                    generation_id=gen_id,
+                    effective_provider=target.provider,
+                    effective_model=target.model,
+                    available_tool_names=available_tool_names,
+                    history_message_count=history_message_count,
+                )
             client = self._get_client(target)
 
             # Accumulators for streaming function calls (per attempt).
@@ -1231,6 +1829,7 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                             break
                         if self._is_generation_cancelled(gen_id):
                             self._health.release_probe(target.provider, target.model)
+                            self.release_turn_affinity(turn_id)
                             return
 
                         choices = getattr(chunk, "choices", None)
@@ -1427,11 +2026,25 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                             )
                         )
                     if function_calls and not self._is_generation_cancelled(gen_id):
+                        self._record_tool_affinity(
+                            turn_id,
+                            provider=target.provider,
+                            model=target.model,
+                            source_generation_id=gen_id,
+                            tool_call_ids=[fc.tool_call_id for fc in function_calls],
+                        )
                         await self.run_function_calls(function_calls)
+                    elif self._is_generation_cancelled(gen_id):
+                        self.release_turn_affinity(turn_id)
+                else:
+                    # Final non-tool response completed; release per-turn affinity so
+                    # the next independent user turn can pick the highest-priority provider.
+                    self.release_turn_affinity(turn_id)
                 return
 
             except asyncio.CancelledError:
                 self._health.release_probe(target.provider, target.model)
+                self.release_turn_affinity(turn_id)
                 raise
 
             except Exception as exc:
@@ -1457,6 +2070,7 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                     scope=classified.scope,
                     reason=err_code,
                     cooldown_seconds=classified.cooldown_seconds,
+                    retry_after_enforced=classified.retry_after_enforced,
                 )
                 last_error_code = err_code
                 last_fallback_reason = err_code
@@ -1467,6 +2081,15 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                     has_tools=bool(params.get("tools")),
                     has_tool_choice=params.get("tool_choice") is not None,
                 )
+                error_details: dict[str, Any] = {}
+                if classified.status_code == 400:
+                    error_details = extract_safe_provider_error_details(exc)
+                elif classified.status_code == 429:
+                    error_details = extract_rate_limit_diagnostics(
+                        exc,
+                        provider=target.provider,
+                        model=target.model,
+                    )
                 logger.warning(
                     "llm_provider_attempt_failed",
                     extra={
@@ -1477,12 +2100,14 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                         "model": target.model,
                         "error_code": err_code,
                         "status_code": classified.status_code,
+                        "attempt_number": attempt_count,
                         "attempt_duration_ms": attempt_ms,
                         "provider_headers_ms": headers_ms,
                         "first_token_timed_out": is_first_token_timeout,
                         "emitted_any_text": attempt_emitted_text,
                         "exception_type": type(exc).__name__,
                         "request_structure": req_structure,
+                        **error_details,
                     },
                 )
 
@@ -1520,12 +2145,14 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                 continue
 
         # All eligible providers failed (or non-retryable error stopped failover).
+        self.release_turn_affinity(turn_id)
         if not self._is_generation_cancelled(gen_id):
             await self._emit_deterministic_failure(
                 turn_id=turn_id,
                 generation_id=gen_id,
                 reason=terminal_reason,
                 error_code=last_error_code,
+                zero_attempts=(attempt_count == 0),
             )
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
@@ -1554,17 +2181,36 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         if gen_id is None:
             gen_id = self._last_gen_id
         if is_tool_continuation and self._session_metrics is not None:
+            prior_rec = (
+                self._session_metrics.get_generation(gen_id)
+                if gen_id is not None and callable(getattr(self._session_metrics, "get_generation", None))
+                else None
+            )
+            prior_is_ack = bool(
+                prior_rec is not None
+                and (
+                    getattr(prior_rec, "is_tool_acknowledgement", False)
+                    or getattr(prior_rec, "is_retrieval_acknowledgement", False)
+                    or getattr(prior_rec, "is_error_announcement", False)
+                )
+            )
             prior_completed_or_acked = (
                 gen_id is None
+                or prior_is_ack
                 or self._is_generation_cancelled(gen_id)
                 or self.has_inline_tool_ack(gen_id)
             )
             if prior_completed_or_acked:
                 start_resp = getattr(self._session_metrics, "start_tool_response_generation", None)
                 if callable(start_resp):
+                    src_gen_id = (
+                        getattr(prior_rec, "error_source_generation_id", None)
+                        if prior_is_ack and getattr(prior_rec, "error_source_generation_id", None) is not None
+                        else gen_id
+                    )
                     resp_rec = start_resp(
                         turn_id=turn_id,
-                        source_generation_id=gen_id,
+                        source_generation_id=src_gen_id,
                         strategy="llm_continuation",
                     )
                     gen_id = resp_rec.generation_id
@@ -1590,12 +2236,35 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
             end_frame.metadata["turn_id"] = turn_id
             end_frame.metadata["generation_id"] = gen_id
 
+        affinity: _TurnToolAffinity | None = None
+        if not is_tool_continuation:
+            # New independent user turn starts fresh provider selection.
+            self._turn_tool_affinity.clear()
+        elif turn_id is not None:
+            candidate = self._turn_tool_affinity.get(turn_id)
+            if candidate is not None:
+                src_rec = (
+                    self._session_metrics.get_generation(candidate.source_generation_id)
+                    if (
+                        candidate.source_generation_id is not None
+                        and self._session_metrics is not None
+                        and callable(getattr(self._session_metrics, "get_generation", None))
+                    )
+                    else None
+                )
+                if src_rec is not None and getattr(src_rec, "is_cancelled_or_failed", False):
+                    self._turn_tool_affinity.pop(turn_id, None)
+                else:
+                    affinity = candidate
+
         await self.push_frame(start_frame)
         try:
             await self._run_with_failover(
                 frame.context,
                 turn_id=turn_id,
                 gen_id=gen_id,
+                is_tool_continuation=is_tool_continuation,
+                affinity=affinity,
             )
         finally:
             await self.push_frame(end_frame)

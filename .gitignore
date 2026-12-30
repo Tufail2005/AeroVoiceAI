@@ -67,6 +67,7 @@ __pycache__/
 htmlcov/
 
 # Generated test audio and benchmark artifacts
+/.artifacts/
 backend/.artifacts/
 !backend/tests/fixtures/audio/*.wav
 

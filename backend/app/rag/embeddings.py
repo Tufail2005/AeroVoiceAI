@@ -90,6 +90,17 @@ class GeminiEmbeddingClient:
         self._timeout_seconds = timeout_seconds
         self._max_retries = max_retries
         self._external_client = http_client
+        self._query_client: httpx.AsyncClient | None = None
+
+    async def close(self) -> None:
+        """Close the lazily reused query HTTP client if one was created."""
+        if self._query_client is not None:
+            client = self._query_client
+            self._query_client = None
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
     @property
     def model(self) -> str:
@@ -120,12 +131,19 @@ class GeminiEmbeddingClient:
             timeout=self._timeout_seconds,
         )
 
-    async def _embed_single(self, formatted_text: str, client: httpx.AsyncClient) -> list[float]:
+    async def _embed_single(
+        self,
+        formatted_text: str,
+        client: httpx.AsyncClient,
+        *,
+        max_retries: int | None = None,
+    ) -> list[float]:
         if not formatted_text.strip():
             raise EmbeddingError("empty_embedding_input", "Cannot embed empty text.")
 
+        retries = self._max_retries if max_retries is None else max(0, max_retries)
         last_error: EmbeddingError | None = None
-        for attempt in range(self._max_retries + 1):
+        for attempt in range(retries + 1):
             try:
                 resp = await self._post_once(client, formatted_text)
             except (httpx.TimeoutException, TimeoutError):
@@ -180,7 +198,7 @@ class GeminiEmbeddingClient:
                         "Embedding provider is temporarily rate limited or unavailable.",
                         retryable=True,
                     )
-                    if attempt < self._max_retries:
+                    if attempt < retries:
                         await asyncio.sleep(delay)
                         continue
                 else:
@@ -190,7 +208,7 @@ class GeminiEmbeddingClient:
                         retryable=False,
                     )
 
-            if attempt < self._max_retries and last_error is not None and last_error.retryable:
+            if attempt < retries and last_error is not None and last_error.retryable:
                 delay = _DEFAULT_BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(0.0, 0.2)
                 await asyncio.sleep(delay)
 
@@ -200,15 +218,14 @@ class GeminiEmbeddingClient:
     async def embed_query(self, query: str) -> list[float]:
         """Generate exactly one validated query embedding (fail-fast, no retries on voice hot path)."""
         formatted = format_query_text(query)
-        saved_retries = self._max_retries
-        self._max_retries = 0
-        try:
-            if self._external_client is not None:
-                return await self._embed_single(formatted, self._external_client)
-            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
-                return await self._embed_single(formatted, client)
-        finally:
-            self._max_retries = saved_retries
+        if self._external_client is not None:
+            return await self._embed_single(formatted, self._external_client, max_retries=0)
+        if self._query_client is None or self._query_client.is_closed:
+            self._query_client = httpx.AsyncClient(
+                timeout=self._timeout_seconds,
+                limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
+            )
+        return await self._embed_single(formatted, self._query_client, max_retries=0)
 
     async def embed_documents(
         self,
