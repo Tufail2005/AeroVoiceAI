@@ -119,6 +119,8 @@ class Settings(BaseSettings):
     llm_cooldown_max_seconds: float = Field(default=300.0, gt=10.0, le=3600.0)
     llm_gemini_reasoning_effort: Literal["none", "minimal", "low", "medium", "high"] | None = "minimal"
     llm_groq_reasoning_effort: Literal["none", "default", "low", "medium", "high"] | None = "low"
+    llm_cloudflare_enable_thinking: bool | None = None
+    llm_cloudflare_max_completion_tokens: int | None = Field(default=None, ge=64, le=1024)
 
     # Gemini (Milestone 3)
     gemini_api_key: SecretStr | None = None

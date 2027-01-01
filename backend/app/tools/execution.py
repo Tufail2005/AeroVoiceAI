@@ -757,10 +757,37 @@ class ToolExecutor:
             generation_id=generation_id,
         )
         tz = get_business_tz(self._timezone_name)
+        from datetime import datetime as _dt
+        business_local_date = _dt.now(tz=tz).date().isoformat()
+        raw_date = (args.date or "").strip()
+        date_arg_present = bool(raw_date)
+        service_filter_present = bool((args.service or "").strip())
+        provider_filter_present = bool((args.doctor or "").strip())
+
         target_date = None
-        if args.date and args.date.strip():
-            resolved, err = resolve_local_date(args.date, tz=tz)
+        date_arg_kind = "missing"
+        if date_arg_present:
+            raw_low = raw_date.lower()
+            resolved, err = resolve_local_date(raw_date, tz=tz)
             if err is not None:
+                date_arg_kind = "invalid"
+                self._log_metric_event(
+                    "availability_check_completed",
+                    turn_id=turn_id,
+                    generation_id=generation_id,
+                    duration_ms=round((time.perf_counter() - av_started) * 1000.0, 2),
+                    date_argument_present=True,
+                    date_argument_kind=date_arg_kind,
+                    business_local_date=business_local_date,
+                    resolved_date=None,
+                    service_filter_present=service_filter_present,
+                    provider_filter_present=provider_filter_present,
+                    date_filter_applied=False,
+                    returned_slot_dates=[],
+                    returned_slot_count=0,
+                    offered_slot_count=0,
+                    constraints_satisfied=False,
+                )
                 return {
                     "status": "invalid_date",
                     "slots": [],
@@ -768,6 +795,10 @@ class ToolExecutor:
                     "summary": "Invalid or past date",
                 }
             target_date = resolved
+            if any(tok in raw_low for tok in ("today", "tomorrow", "tonight", "now", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "mon", "tue", "wed", "thu", "fri", "sat", "sun")):
+                date_arg_kind = "relative"
+            else:
+                date_arg_kind = "absolute"
 
         slots = await self._simulator.check_availability(
             organization_id=str(self._organization_id),
@@ -781,12 +812,27 @@ class ToolExecutor:
         )
         if slots:
             self.memory.record_offered_slots(slots)
+        returned_slot_dates = sorted({str(s.get("date")) for s in slots if s.get("date")})
+        constraints_satisfied = (
+            target_date is None
+            or all(s.get("date") == target_date.isoformat() for s in slots)
+        )
         self._log_metric_event(
             "availability_check_completed",
             turn_id=turn_id,
             generation_id=generation_id,
             duration_ms=round((time.perf_counter() - av_started) * 1000.0, 2),
+            date_argument_present=date_arg_present,
+            date_argument_kind=date_arg_kind,
+            business_local_date=business_local_date,
+            resolved_date=target_date.isoformat() if target_date else None,
+            service_filter_present=service_filter_present,
+            provider_filter_present=provider_filter_present,
+            date_filter_applied=target_date is not None,
+            returned_slot_dates=returned_slot_dates,
+            returned_slot_count=len(slots),
             offered_slot_count=len(slots),
+            constraints_satisfied=constraints_satisfied,
         )
         return {
             "status": "available" if slots else "unavailable",

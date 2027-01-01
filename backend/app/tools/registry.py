@@ -75,7 +75,11 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         json_properties={
             "date": {
                 "type": "string",
-                "description": "Optional date such as 'YYYY-MM-DD', 'today', or 'tomorrow'.",
+                "description": (
+                    "Optional date filter such as 'YYYY-MM-DD', 'today', or 'tomorrow'. "
+                    "Always pass this when the caller specifies a day (for example, 'tomorrow' "
+                    "or a weekday); omitting it returns the earliest upcoming slots starting today."
+                ),
             },
             "doctor": {
                 "type": "string",
@@ -126,8 +130,14 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "patient_name": {
                 "type": "string",
                 "description": (
-                    "Exact latest patient name spelling supplied by the caller. Never combine "
-                    "parts of conflicting earlier and later names; if unclear, ask once to clarify."
+                    "Exact patient name supplied by the caller. Preserve the exact latest "
+                    "spelling and explicit corrections. Never transfer the caller's surname "
+                    "to another person or combine names from different people. If the booking "
+                    "is for someone else (e.g., friend, parent, child) and their name was not "
+                    "given, do NOT use the caller's name—ask for the patient's name first. "
+                    "Only use the caller's name when booking for themselves. A single supplied "
+                    "first name is valid when no surname was given; if a required name is "
+                    "missing or unclear, ask once to clarify."
                 ),
             },
             "decision": {

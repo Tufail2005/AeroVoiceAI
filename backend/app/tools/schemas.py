@@ -154,7 +154,7 @@ def resolve_local_date(
     # Strip trailing period/time qualifiers like "tomorrow afternoon".
     text = re.sub(r"\b(morning|afternoon|evening|night|around|after|before|between)\b.*$", "", text).strip()
     if not text:
-        return today, None
+        return None, "missing_date"
 
     if text in ("today", "tonight", "now", "this"):
         return today, None

@@ -61,6 +61,11 @@ DETERMINISTIC_UNAVAILABLE_MESSAGE = (
 # so repeated provider failures never spam TTS continuously.
 FALLBACK_SPEECH_DEDUP_SECONDS = 20.0
 
+# Floor per attempt on tool continuations that entered with viable FC budget so
+# a fallback provider (e.g., Groq) still gets a bounded shot inside turn_budget
+# after an affinity provider timeout instead of aborting with ~15 ms left.
+MIN_CONTINUATION_ATTEMPT_TIMEOUT_SECONDS = 1.2
+
 _THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
@@ -678,6 +683,8 @@ class LLMTarget:
     base_url: str
     api_key: SecretStr | str
     reasoning_effort: str | None = None
+    enable_thinking: bool | None = None
+    max_completion_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.api_key, str):
@@ -717,6 +724,8 @@ def build_llm_targets(settings: Settings) -> list[LLMTarget]:
                     base_url=CLOUDFLARE_OPENAI_BASE_URL_TEMPLATE.format(account_id=acct_id),
                     api_key=SecretStr(tok_obj.get_secret_value().strip()),
                     reasoning_effort=None,
+                    enable_thinking=settings.llm_cloudflare_enable_thinking,
+                    max_completion_tokens=settings.llm_cloudflare_max_completion_tokens,
                 )
             )
         elif provider == "gemini":
@@ -1233,6 +1242,8 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         self._active_model: str = targets[0].model
         # Per-turn cumulative LLM waiting deadlines (bounded dict).
         self._turn_deadlines: dict[int, float] = {}
+        # Per-turn cumulative LLM first-content budget remaining (excludes legitimate tool time).
+        self._turn_fc_remaining: dict[int, float] = {}
         # Per-turn active tool-calling provider affinity (bounded dict, cleared on turn end).
         self._turn_tool_affinity: dict[int, _TurnToolAffinity] = {}
         # Tracks last sanitized message diagnostics without changing _build_params return type.
@@ -1242,6 +1253,50 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         self._inline_ack_generations: set[int] = set()
         self._last_turn_id: int | None = None
         self._last_gen_id: int | None = None
+        self._log_session_config()
+
+    def _target_reasoning_mode(self, target: LLMTarget) -> str:
+        if target.provider == "cloudflare":
+            if target.enable_thinking is False:
+                return "disabled"
+            if target.enable_thinking is True:
+                return "enabled"
+            return "unknown"
+        if target.reasoning_effort == "none":
+            return "disabled"
+        if target.reasoning_effort:
+            return "enabled"
+        return "unknown"
+
+    def _log_session_config(self) -> None:
+        if self._session_metrics is None:
+            return
+        log_fn = getattr(self._session_metrics, "log_event", None)
+        if not callable(log_fn):
+            return
+        target_summaries = [
+            {
+                "provider": t.provider,
+                "model": t.model,
+                "reasoning_mode": self._target_reasoning_mode(t),
+                "enable_thinking": t.enable_thinking,
+                "max_completion_tokens": (
+                    t.max_completion_tokens
+                    if t.max_completion_tokens is not None
+                    else self._max_completion_tokens
+                ),
+            }
+            for t in self._targets
+        ]
+        log_fn(
+            "llm_session_config",
+            failover_strategy=self._failover_strategy,
+            first_content_timeout_seconds=self._first_content_timeout_seconds,
+            total_first_content_budget_seconds=self._total_first_content_budget_seconds,
+            max_failover_duration_seconds=self._max_failover_duration_seconds,
+            turn_budget_seconds=self._turn_budget_seconds,
+            targets=target_summaries,
+        )
 
     def release_turn_affinity(self, turn_id: int | None) -> None:
         """Clear active tool-calling provider affinity for ``turn_id``."""
@@ -1309,6 +1364,34 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
             self._turn_deadlines[turn_id] = now + self._turn_budget_seconds
         return min(base_deadline, self._turn_deadlines[turn_id])
 
+    def _get_remaining_fc_budget(self, turn_id: int | None, local_spent: float) -> float:
+        """Return remaining shared first-content budget for ``turn_id``.
+
+        Tracks cumulative LLM wait time prior to first usable content/tool call so
+        prior failed or slow attempts reduce subsequent continuation budget without
+        penalizing legitimate tool execution time.
+        """
+        if self._failover_strategy not in ("budgeted_chain", "health_aware"):
+            return self._max_failover_duration_seconds
+        if turn_id is None or turn_id < 1:
+            return max(0.0, self._total_first_content_budget_seconds - local_spent)
+        if turn_id not in self._turn_fc_remaining:
+            if len(self._turn_fc_remaining) > 64:
+                oldest = min(self._turn_fc_remaining)
+                self._turn_fc_remaining.pop(oldest, None)
+            self._turn_fc_remaining[turn_id] = self._total_first_content_budget_seconds
+        return max(0.0, self._turn_fc_remaining[turn_id])
+
+    def _charge_fc_budget(self, turn_id: int | None, elapsed_seconds: float) -> None:
+        if elapsed_seconds <= 0:
+            return
+        if turn_id is None or turn_id < 1:
+            return
+        if turn_id in self._turn_fc_remaining:
+            self._turn_fc_remaining[turn_id] = max(
+                0.0, self._turn_fc_remaining[turn_id] - elapsed_seconds
+            )
+
     @property
     def active_provider(self) -> str:
         return self._active_provider
@@ -1353,6 +1436,7 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         self._thought_signatures.clear()
         self._thought_signature_models.clear()
         self._turn_deadlines.clear()
+        self._turn_fc_remaining.clear()
         self._turn_tool_affinity.clear()
         self._last_sanitized_diag.clear()
         self._inline_ack_generations.clear()
@@ -1399,7 +1483,11 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         params: dict[str, Any] = {
             "model": target.model,
             "stream": True,
-            "max_completion_tokens": self._max_completion_tokens,
+            "max_completion_tokens": (
+                target.max_completion_tokens
+                if target.max_completion_tokens is not None
+                else self._max_completion_tokens
+            ),
             "temperature": self._temperature,
         }
         messages = invocation_params.get("messages")
@@ -1436,6 +1524,12 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
             params["tool_choice"] = invocation_params["tool_choice"]
         if target.reasoning_effort and target.provider != "cloudflare":
             params["reasoning_effort"] = target.reasoning_effort
+        if target.provider == "cloudflare":
+            params["stream_options"] = {"include_usage": True}
+            if target.enable_thinking is not None:
+                params["extra_body"] = {
+                    "chat_template_kwargs": {"enable_thinking": target.enable_thinking}
+                }
         return params
 
     async def _emit_provider_status(
@@ -1611,11 +1705,7 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
         primary = self._targets[0]
         failover_start = time.monotonic()
         deadline = self._get_turn_deadline(turn_id, failover_start)
-        first_content_budget_deadline = (
-            min(deadline, failover_start + self._total_first_content_budget_seconds)
-            if self._failover_strategy in ("budgeted_chain", "health_aware")
-            else deadline
-        )
+        local_fc_spent = 0.0
         attempt_count = 0
         fallback_count = 0
         last_error_code = "all_providers_unavailable"
@@ -1655,6 +1745,7 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
             (idx, target, False) for idx, target in enumerate(ordered_targets)
         ]
         used_latency_recovery = False
+        continuation_fallback_used = False
         q_pos = 0
         while q_pos < len(candidate_queue):
             idx, target, is_recovery_probe = candidate_queue[q_pos]
@@ -1671,8 +1762,19 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                 terminal_reason = "failover_budget_exhausted"
                 break
 
-            remaining_fc_budget = first_content_budget_deadline - now
-            if idx > 0 and self._failover_strategy in ("budgeted_chain", "health_aware") and remaining_fc_budget <= 0.25:
+            remaining_fc_budget = self._get_remaining_fc_budget(turn_id, local_fc_spent)
+            needs_continuation_fallback = (
+                is_tool_continuation
+                and attempt_count > 0
+                and not continuation_fallback_used
+                and remaining_budget > 0.5
+            )
+            if (
+                (idx > 0 or is_tool_continuation)
+                and self._failover_strategy in ("budgeted_chain", "health_aware")
+                and remaining_fc_budget <= 0.25
+                and not needs_continuation_fallback
+            ):
                 last_error_code = "first_content_budget_exhausted"
                 last_fallback_reason = "first_content_budget_exhausted"
                 terminal_reason = "first_content_budget_exhausted"
@@ -1722,6 +1824,8 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                             candidate_queue.append((0, rec_target, True))
                     continue
 
+            if needs_continuation_fallback and remaining_fc_budget <= 0.25:
+                continuation_fallback_used = True
             attempt_count += 1
             attempt_start = time.monotonic()
             if idx > 0 and attempt_count == 1:
@@ -1731,15 +1835,27 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
 
             attempt_timeout = min(self._request_timeout_seconds, remaining_budget)
             if self._failover_strategy in ("budgeted_chain", "health_aware"):
+                effective_fc_budget = remaining_fc_budget
+                if is_tool_continuation:
+                    effective_fc_budget = max(
+                        remaining_fc_budget,
+                        min(MIN_CONTINUATION_ATTEMPT_TIMEOUT_SECONDS, remaining_budget),
+                    )
                 first_content_timeout = min(
                     self._first_content_timeout_seconds,
                     attempt_timeout,
-                    max(0.4, remaining_fc_budget),
+                    effective_fc_budget,
                 )
             else:
                 first_content_timeout = min(self._first_content_timeout_seconds, attempt_timeout)
             first_content_deadline = attempt_start + first_content_timeout
+            attempt_prep_start = time.monotonic()
             params = self._build_params(target, invocation_params)
+            request_prep_ms = round((time.monotonic() - attempt_prep_start) * 1000.0, 2)
+            configured_completion_limit = params.get("max_completion_tokens")
+            reasoning_mode = self._target_reasoning_mode(target)
+            remaining_turn_budget_ms = round(max(0.0, remaining_budget) * 1000.0, 2)
+            remaining_fc_budget_ms = round(max(0.0, remaining_fc_budget) * 1000.0, 2)
             available_tool_names = [
                 str(t.get("function", {}).get("name"))
                 for t in (params.get("tools") or [])
@@ -1784,6 +1900,12 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                     effective_model=target.model,
                     available_tool_names=available_tool_names,
                     history_message_count=history_message_count,
+                    request_prep_ms=request_prep_ms,
+                    configured_completion_limit=configured_completion_limit,
+                    reasoning_mode=reasoning_mode,
+                    first_content_timeout_ms=round(first_content_timeout * 1000.0, 2),
+                    remaining_turn_budget_ms=remaining_turn_budget_ms,
+                    remaining_fc_budget_ms=remaining_fc_budget_ms,
                 )
             client = self._get_client(target)
 
@@ -1799,6 +1921,18 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
             attempt_emitted_text = False
             saw_meaningful_progress = False
             headers_ms: float | None = None
+            first_chunk_ms: float | None = None
+            first_tool_call_ms: float | None = None
+            first_content_ms: float | None = None
+            fc_budget_charged = False
+            chunk_count = 0
+            content_chars = 0
+            reasoning_chars = 0
+            finish_reason: str | None = None
+            prompt_tokens: int | None = None
+            completion_tokens: int | None = None
+            reasoning_tokens: int | None = None
+            total_tokens: int | None = None
             pending_thought_sigs: dict[str, str] = {}
 
             try:
@@ -1832,50 +1966,94 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                             self.release_turn_affinity(turn_id)
                             return
 
+                        chunk_count += 1
+                        now_attempt_ms = round((time.monotonic() - attempt_start) * 1000.0, 2)
+                        if first_chunk_ms is None:
+                            first_chunk_ms = now_attempt_ms
+                        chunk_usage = getattr(chunk, "usage", None)
+                        if chunk_usage is not None:
+                            prompt_tokens = getattr(chunk_usage, "prompt_tokens", prompt_tokens)
+                            completion_tokens = getattr(chunk_usage, "completion_tokens", completion_tokens)
+                            total_tokens = getattr(chunk_usage, "total_tokens", total_tokens)
+                            c_details = getattr(chunk_usage, "completion_tokens_details", None)
+                            if c_details is not None:
+                                r_tok = getattr(c_details, "reasoning_tokens", None)
+                                if r_tok is not None:
+                                    reasoning_tokens = r_tok
+
                         choices = getattr(chunk, "choices", None)
                         if not choices:
                             continue
-                        delta = getattr(choices[0], "delta", None)
+                        choice0 = choices[0]
+                        fr = getattr(choice0, "finish_reason", None)
+                        if fr:
+                            finish_reason = str(fr)
+                        delta = getattr(choice0, "delta", None)
                         if delta is None:
                             continue
+
+                        # Count reasoning output for diagnostics only; never emit, log text, or send to TTS.
+                        rc = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                        if not rc:
+                            model_extra = getattr(delta, "model_extra", None)
+                            if isinstance(model_extra, dict):
+                                rc = model_extra.get("reasoning_content") or model_extra.get("reasoning")
+                        if isinstance(rc, str) and rc:
+                            reasoning_chars += len(rc)
 
                         tool_calls = getattr(delta, "tool_calls", None)
                         if tool_calls:
                             saw_tool_calls = True
-                            tc = tool_calls[0]
-                            tc_index = getattr(tc, "index", 0)
-                            if tc_index != func_idx:
-                                if func_idx >= 0 and cur_name:
-                                    functions_list.append(cur_name)
-                                    arguments_list.append(cur_args or "{}")
-                                    tool_id_list.append(cur_id)
-                                func_idx = tc_index
-                                cur_name = ""
-                                cur_args = ""
-                                cur_id = ""
-                            tc_id = getattr(tc, "id", None)
-                            if tc_id:
-                                cur_id = tc_id
-                            fn_obj = getattr(tc, "function", None)
-                            if fn_obj is not None:
-                                if getattr(fn_obj, "name", None):
-                                    cur_name += fn_obj.name
-                                    saw_meaningful_progress = True
-                                if getattr(fn_obj, "arguments", None):
-                                    cur_args += fn_obj.arguments
-                                    if cur_args.strip():
+                            if first_tool_call_ms is None:
+                                first_tool_call_ms = now_attempt_ms
+                            for tc in tool_calls:
+                                tc_index = getattr(tc, "index", 0)
+                                if tc_index != func_idx:
+                                    if func_idx >= 0 and cur_name:
+                                        functions_list.append(cur_name)
+                                        arguments_list.append(cur_args or "{}")
+                                        tool_id_list.append(cur_id)
+                                    func_idx = tc_index
+                                    cur_name = ""
+                                    cur_args = ""
+                                    cur_id = ""
+                                tc_id = getattr(tc, "id", None)
+                                if tc_id:
+                                    cur_id = tc_id
+                                fn_obj = getattr(tc, "function", None)
+                                if fn_obj is not None:
+                                    if getattr(fn_obj, "name", None):
+                                        cur_name += fn_obj.name
                                         saw_meaningful_progress = True
-                            sig = _extract_thought_signature(tc)
-                            if sig and cur_id:
-                                pending_thought_sigs[cur_id] = sig
+                                    if getattr(fn_obj, "arguments", None):
+                                        cur_args += fn_obj.arguments
+                                        if cur_args.strip():
+                                            saw_meaningful_progress = True
+                                sig = _extract_thought_signature(tc)
+                                if sig and cur_id:
+                                    pending_thought_sigs[cur_id] = sig
                             continue
+
+                        if not fc_budget_charged and saw_meaningful_progress:
+                            fc_elapsed = max(0.0, time.monotonic() - attempt_start)
+                            local_fc_spent += fc_elapsed
+                            self._charge_fc_budget(turn_id, fc_elapsed)
+                            fc_budget_charged = True
 
                         content = getattr(delta, "content", None)
                         if content:
                             cleaned = strip_thinking_tags(content)
                             if not cleaned:
                                 continue
+                            content_chars += len(cleaned)
+                            if first_content_ms is None:
+                                first_content_ms = now_attempt_ms
                             saw_meaningful_progress = True
+                            if not fc_budget_charged:
+                                fc_elapsed = max(0.0, time.monotonic() - attempt_start)
+                                local_fc_spent += fc_elapsed
+                                self._charge_fc_budget(turn_id, fc_elapsed)
+                                fc_budget_charged = True
                             if not first_token_seen:
                                 first_token_seen = True
                                 effective_ttft_ms = round((time.monotonic() - attempt_start) * 1000.0, 2)
@@ -1917,8 +2095,27 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                             await self.push_frame(text_frame)
 
                 # Stream succeeded completely.
+                attempt_elapsed_s = max(0.0, time.monotonic() - attempt_start)
+                if not fc_budget_charged:
+                    local_fc_spent += attempt_elapsed_s
+                    self._charge_fc_budget(turn_id, attempt_elapsed_s)
+                    fc_budget_charged = True
+                post_attempt_turn_rem_ms = round(max(0.0, deadline - time.monotonic()) * 1000.0, 2)
+                post_attempt_fc_rem_ms = round(
+                    self._get_remaining_fc_budget(turn_id, local_fc_spent) * 1000.0, 2
+                )
                 if not attempt_emitted_text and not saw_tool_calls:
-                    attempt_ms = round((time.monotonic() - attempt_start) * 1000.0, 2)
+                    attempt_ms = round(attempt_elapsed_s * 1000.0, 2)
+                    if chunk_count == 0:
+                        empty_category = "no_response_chunks"
+                    elif reasoning_chars > 0 and finish_reason == "length":
+                        empty_category = "completion_budget_exhausted_reasoning_only"
+                    elif reasoning_chars > 0:
+                        empty_category = "reasoning_only"
+                    elif finish_reason == "length":
+                        empty_category = "completion_budget_exhausted"
+                    else:
+                        empty_category = "empty_content"
                     self._health.record_failure(
                         target.provider,
                         target.model,
@@ -1946,13 +2143,86 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                             "generation_id": gen_id,
                             "provider": target.provider,
                             "model": target.model,
+                            "attempt_number": attempt_count,
                             "attempt_duration_ms": attempt_ms,
+                            "request_prep_ms": request_prep_ms,
+                            "provider_headers_ms": headers_ms,
+                            "first_chunk_ms": first_chunk_ms,
+                            "first_content_ms": first_content_ms,
+                            "first_tool_call_ms": first_tool_call_ms,
+                            "finish_reason": finish_reason,
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "reasoning_tokens": reasoning_tokens,
+                            "total_tokens": total_tokens,
+                            "configured_completion_limit": configured_completion_limit,
+                            "reasoning_mode": reasoning_mode,
+                            "content_chars": content_chars,
+                            "reasoning_chars": reasoning_chars,
+                            "tool_call_count": 0,
+                            "tool_args_complete": None,
+                            "empty_response_category": empty_category,
+                            "fallback_reason": "empty_llm_response",
+                            "remaining_turn_budget_ms": post_attempt_turn_rem_ms,
+                            "remaining_fc_budget_ms": post_attempt_fc_rem_ms,
                         },
                     )
                     continue
 
-                attempt_ms = round((time.monotonic() - attempt_start) * 1000.0, 2)
+                if finish_reason == "length" and attempt_emitted_text:
+                    logger.warning(
+                        "llm_response_truncated",
+                        extra={
+                            "session_id": self._session_id,
+                            "turn_id": turn_id,
+                            "generation_id": gen_id,
+                            "provider": target.provider,
+                            "model": target.model,
+                            "finish_reason": finish_reason,
+                            "configured_completion_limit": configured_completion_limit,
+                            "reasoning_mode": reasoning_mode,
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "reasoning_tokens": reasoning_tokens,
+                            "total_tokens": total_tokens,
+                            "content_chars": content_chars,
+                            "reasoning_chars": reasoning_chars,
+                        },
+                    )
+
+                attempt_ms = round(attempt_elapsed_s * 1000.0, 2)
                 self._health.record_success(target.provider, target.model, ttft_ms=attempt_ms)
+                logger.info(
+                    "llm_provider_attempt_completed",
+                    extra={
+                        "session_id": self._session_id,
+                        "turn_id": turn_id,
+                        "generation_id": gen_id,
+                        "provider": target.provider,
+                        "model": target.model,
+                        "attempt_number": attempt_count,
+                        "attempt_duration_ms": attempt_ms,
+                        "request_prep_ms": request_prep_ms,
+                        "provider_headers_ms": headers_ms,
+                        "first_chunk_ms": first_chunk_ms,
+                        "first_content_ms": first_content_ms,
+                        "first_tool_call_ms": first_tool_call_ms,
+                        "finish_reason": finish_reason,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "reasoning_tokens": reasoning_tokens,
+                        "total_tokens": total_tokens,
+                        "configured_completion_limit": configured_completion_limit,
+                        "reasoning_mode": reasoning_mode,
+                        "content_chars": content_chars,
+                        "reasoning_chars": reasoning_chars,
+                        "tool_call_count": len(functions_list) + (1 if saw_tool_calls and cur_name else 0),
+                        "tool_args_complete": True if saw_tool_calls else None,
+                        "empty_response_category": None,
+                        "remaining_turn_budget_ms": post_attempt_turn_rem_ms,
+                        "remaining_fc_budget_ms": post_attempt_fc_rem_ms,
+                    },
+                )
                 self._active_provider = target.provider
                 self._active_model = target.model
                 self._record_meta(
@@ -2003,10 +2273,14 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                         generation_id=gen_id,
                     )
                     function_calls: list[FunctionCallFromLLM] = []
+                    incomplete_tool_calls = 0
                     for fn_name, raw_args, tc_id in zip(functions_list, arguments_list, tool_id_list):
                         try:
                             parsed_args = json.loads(raw_args)
-                        except json.JSONDecodeError:
+                            if not isinstance(parsed_args, dict):
+                                raise ValueError("Tool arguments must be a JSON object")
+                        except (json.JSONDecodeError, ValueError):
+                            incomplete_tool_calls += 1
                             logger.warning(
                                 "llm_tool_args_parse_failed",
                                 extra={
@@ -2014,6 +2288,11 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                                     "turn_id": turn_id,
                                     "generation_id": gen_id,
                                     "provider": target.provider,
+                                    "model": target.model,
+                                    "finish_reason": finish_reason,
+                                    "tool_args_complete": False,
+                                    "empty_response_category": "incomplete_tool_call",
+                                    "reasoning_chars": reasoning_chars,
                                 },
                             )
                             continue
@@ -2025,6 +2304,18 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                                 arguments=parsed_args,
                             )
                         )
+                    if not function_calls and not attempt_emitted_text and incomplete_tool_calls > 0:
+                        self._health.record_failure(
+                            target.provider,
+                            target.model,
+                            scope="model",
+                            reason="incomplete_tool_call",
+                            cooldown_seconds=min(10.0, self._cooldown_max_seconds),
+                        )
+                        last_error_code = "incomplete_tool_call"
+                        last_fallback_reason = "incomplete_tool_call"
+                        fallback_delay_ms += attempt_ms
+                        continue
                     if function_calls and not self._is_generation_cancelled(gen_id):
                         self._record_tool_affinity(
                             turn_id,
@@ -2048,7 +2339,16 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                 raise
 
             except Exception as exc:
-                attempt_ms = round((time.monotonic() - attempt_start) * 1000.0, 2)
+                attempt_elapsed_s = max(0.0, time.monotonic() - attempt_start)
+                if not fc_budget_charged:
+                    local_fc_spent += attempt_elapsed_s
+                    self._charge_fc_budget(turn_id, attempt_elapsed_s)
+                    fc_budget_charged = True
+                attempt_ms = round(attempt_elapsed_s * 1000.0, 2)
+                post_attempt_turn_rem_ms = round(max(0.0, deadline - time.monotonic()) * 1000.0, 2)
+                post_attempt_fc_rem_ms = round(
+                    self._get_remaining_fc_budget(turn_id, local_fc_spent) * 1000.0, 2
+                )
                 classified = classify_llm_error(
                     exc,
                     default_cooldown_seconds=self._cooldown_default_seconds,
@@ -2102,9 +2402,24 @@ class ResilientLLMService(LLMService[OpenAILLMAdapter]):
                         "status_code": classified.status_code,
                         "attempt_number": attempt_count,
                         "attempt_duration_ms": attempt_ms,
+                        "request_prep_ms": request_prep_ms,
                         "provider_headers_ms": headers_ms,
+                        "first_chunk_ms": first_chunk_ms,
+                        "first_content_ms": first_content_ms,
+                        "first_tool_call_ms": first_tool_call_ms,
+                        "finish_reason": finish_reason,
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "reasoning_tokens": reasoning_tokens,
+                        "total_tokens": total_tokens,
+                        "configured_completion_limit": configured_completion_limit,
+                        "reasoning_mode": reasoning_mode,
+                        "content_chars": content_chars,
+                        "reasoning_chars": reasoning_chars,
                         "first_token_timed_out": is_first_token_timeout,
                         "emitted_any_text": attempt_emitted_text,
+                        "remaining_turn_budget_ms": post_attempt_turn_rem_ms,
+                        "remaining_fc_budget_ms": post_attempt_fc_rem_ms,
                         "exception_type": type(exc).__name__,
                         "request_structure": req_structure,
                         **error_details,

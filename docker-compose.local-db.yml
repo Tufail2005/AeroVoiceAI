@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: aerovoice-local-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aerovoice_local
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${LOCAL_PG_ADMIN_PASSWORD:?Set LOCAL_PG_ADMIN_PASSWORD}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - aerovoice_local_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d aerovoice_local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  aerovoice_local_pgdata:
+    name: aerovoice_local_pgdata

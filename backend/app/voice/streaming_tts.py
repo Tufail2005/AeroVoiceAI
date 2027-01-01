@@ -17,8 +17,17 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pipecat.frames.frames import ErrorFrame, Frame, TTSAudioRawFrame, TTSStoppedFrame
+from pipecat.frames.frames import (
+    ErrorFrame,
+    Frame,
+    FunctionCallInProgressFrame,
+    FunctionCallResultFrame,
+    TTSAudioRawFrame,
+    TTSStoppedFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.deepgram.tts import DeepgramTTSService
+from pipecat.services.tts_service import TTSService
 from pipecat.utils.text.base_text_aggregator import Aggregation, BaseTextAggregator, TextType
 from websockets.protocol import State
 
@@ -423,6 +432,39 @@ class StreamingDeepgramTTSService(DeepgramTTSService):
                 logger.warning("Deferred Deepgram TTS flush failed: %s", e)
 
         self._deferred_flush_task = asyncio.create_task(_run_deferred())
+
+    async def queue_frame(
+        self,
+        frame: Frame,
+        direction: FrameDirection = FrameDirection.DOWNSTREAM,
+        callback: Any = None,
+    ) -> None:
+        if (
+            direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, (FunctionCallInProgressFrame, FunctionCallResultFrame))
+        ):
+            if self._cancelling:
+                return
+            # Bypass FrameProcessor.__process_queue because DeepgramTTSService sets
+            # pause_frame_processing=True and TTSService._handle_tts_speak() clears
+            # __process_event while an ack audio context is open.
+            await self.push_frame(frame, direction)
+            if callback is not None:
+                await callback(self, frame, direction)
+            return
+        await super().queue_frame(frame, direction, callback)
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        if (
+            direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, (FunctionCallInProgressFrame, FunctionCallResultFrame))
+        ):
+            # Bypass TTSService._audio_context_manager so tool continuation starts
+            # immediately while any slow-tool acknowledgement plays in FIFO order.
+            await super(TTSService, self).process_frame(frame, direction)
+            await self.push_frame(frame, direction)
+            return
+        await super().process_frame(frame, direction)
 
     async def flush_audio(self, context_id: str | None = None):
         """Send a final ``Flush`` only if unflushed text exists and budget allows."""
