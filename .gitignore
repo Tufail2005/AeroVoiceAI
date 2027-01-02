@@ -73,3 +73,6 @@ backend/.artifacts/
 
 # Temporary frontend voice test build output
 .voice-test-dist/
+
+# Keep local docs untracked
+docs/
