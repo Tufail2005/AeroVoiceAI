@@ -59,10 +59,6 @@ MAX_OUTBOUND_AUDIO_QUEUE = 50
 FINAL_DEDUP_WINDOW_SECONDS = 1.5
 # Post-VAD grace window before nudging Gemini Live STT with audioStreamEnd.
 DEFAULT_POST_VAD_FLUSH_DELAY_MS = 650
-# Minimum gap between provider status events for the same state.
-DEFAULT_FALLBACK_REPEAT_PROMPT = (
-    "Sorry, I switched speech recognition briefly. Could you repeat what you just said?"
-)
 
 _VOCAB_STOPWORDS = frozenset(
     {

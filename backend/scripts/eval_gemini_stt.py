@@ -22,12 +22,10 @@ import csv
 import hashlib
 import json
 import math
-import os
 import re
 import struct
 import sys
 import time
-import wave
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -40,7 +38,6 @@ from scripts.eval_stt_accuracy import (
     DIAGNOSTIC_KNOWN_NAMES_EVAL_ONLY,
     FRAME_BYTES,
     FRAME_MS,
-    FRAME_SAMPLES,
     QUICK_20_MANIFEST,
     SAMPLE_RATE,
     _atomic_write_json,

@@ -15,7 +15,6 @@ import gc
 import json
 import os
 import resource
-import sys
 import time
 import uuid
 from datetime import UTC, datetime, timedelta

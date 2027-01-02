@@ -61,16 +61,6 @@ def _is_placeholder_patient_name(name: str) -> bool:
     return norm in _INVALID_PATIENT_NAMES
 
 
-def _safe_json(value: Any, *, max_len: int = 800) -> str:
-    try:
-        raw = json.dumps(value, default=str)
-    except (TypeError, ValueError):
-        raw = "{}"
-    if len(raw) > max_len:
-        return raw[:max_len] + "..."
-    return raw
-
-
 def serialize_tool_result(result: dict[str, Any]) -> str:
     return json.dumps(result, default=str)
 

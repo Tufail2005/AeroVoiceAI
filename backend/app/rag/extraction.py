@@ -38,11 +38,6 @@ class ExtractionError(RuntimeError):
         self.message = message
 
 
-class ExtractedTableRow(BaseModel):
-    values: list[str] = Field(default_factory=list)
-    notes: str | None = None
-
-
 class ExtractedTable(BaseModel):
     title: str | None = None
     headers: list[str] = Field(default_factory=list)

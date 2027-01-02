@@ -36,15 +36,6 @@ _CURRENCY_OR_PRICE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SESSION_MEMORY_PHRASES = frozenset(
-    {
-        "what did i just say",
-        "repeat what i said",
-        "can you repeat that",
-        "say that again",
-    }
-)
-
 _GREETING_AND_FILLER_PHRASES = frozenset(
     {
         "hi",
@@ -121,10 +112,6 @@ _CANCELLATION_RESTRICTION_RE = re.compile(
 )
 _PRICE_QUERY_RE = re.compile(
     r"\b(?:price|pricing|cost|how much|fee|fees|charge|charges|rate|rent|maintenance|include|included|crown)\b",
-    re.IGNORECASE,
-)
-_DURATION_UNIT_RE = re.compile(
-    r"\b\d+(?:\.\d+)?\s*(?:mins?|minutes?|hrs?|hours?|days?|weeks?|months?|years?|visits?|sessions?)\b",
     re.IGNORECASE,
 )
 # Words that signal a qualifier/exclusion but must NEVER by themselves establish topic relevance.

@@ -23,7 +23,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any
 
 from pipecat.frames.frames import (
     Frame,
@@ -58,7 +58,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.deepgram.tts import DeepgramTTSService
-from pipecat.services.groq.llm import GroqLLMService
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 from pipecat.turns.user_start.transcription_user_turn_start_strategy import (
     TranscriptionUserTurnStartStrategy,
@@ -85,7 +84,6 @@ from app.voice.serializer import (
     make_control_event,
 )
 from app.voice.turnsense import (
-    InterruptionIntent,
     TurnSenseSessionState,
     classify_interruption,
     classify_interruption_detailed,
@@ -121,23 +119,6 @@ _RAG_ACK_TEMPLATES: dict[str, str] = {
     "knowledge_location": "Let me check our location for you.",
 }
 _DEFAULT_RAG_ACK = "Let me check that for you."
-_SYMPTOM_CUE_RE = re.compile(
-    r"\b(?:pain|toothache|ache|aching|hurts|hurting|swollen|bleeding|cavity|sensitive|sensitivity)\b",
-    re.IGNORECASE,
-)
-_KNOWLEDGE_SUBJECT_TERMS = (
-    "root canal",
-    "dental cleaning",
-    "general consultation",
-    "cleaning",
-    "consultation",
-    "crown",
-    "implant",
-    "whitening",
-    "braces",
-    "extraction",
-    "insurance",
-)
 
 
 def select_rag_acknowledgement(sub_intent: str | None, *, max_words: int = 8) -> str:
@@ -201,144 +182,6 @@ DEFAULT_USER_SPEECH_TIMEOUT_SECS = 0.6
 DEFAULT_INCOMPLETE_EXTRA_TIMEOUT_SECS = 0.9
 DEFAULT_MAX_TURN_WAIT_SECS = 2.5
 DEFAULT_MAX_COMPLETION_TOKENS = 160
-
-_POLICY_OR_KNOWLEDGE_HINTS = (
-    "policy",
-    "policies",
-    "cancel",
-    "cancellation",
-    "refund",
-    "fee",
-    "fees",
-    "cost",
-    "costs",
-    "price",
-    "pricing",
-    "how much",
-    "root canal",
-    "hours",
-    "open",
-    "address",
-    "duration",
-    "how long",
-    "insurance",
-    "insured",
-    "claim",
-    "deductible",
-    "eligible",
-    "eligibility",
-    "qualify",
-    "requirement",
-    "requirements",
-    "warranty",
-    "discount",
-    "cheaper",
-    "explain",
-    "covered",
-    "coverage",
-    "document",
-    "documents",
-    "brochure",
-    "pdf",
-    "terms",
-    "condition",
-    "conditions",
-    "treatment",
-    "procedure",
-    "package",
-    "packages",
-    "included",
-    "services",
-    "offer",
-    "accept",
-    "preparation",
-    "prepare for",
-    "aftercare",
-    "recovery",
-)
-_KNOWLEDGE_QUESTION_PREFIXES = (
-    "what is ",
-    "what are ",
-    "what's ",
-    "how does ",
-    "how do ",
-    "why ",
-    "do you ",
-    "does the ",
-    "does it ",
-    "is there ",
-    "are there ",
-    "can you explain",
-    "tell me about ",
-    "according to",
-)
-_TOOL_ONLY_DENTAL_HINTS = (
-    "appointment",
-    "slot",
-    "slots",
-    "available tomorrow",
-    "tomorrow afternoon",
-    "tomorrow morning",
-    "book the",
-    "book that",
-    "first one",
-    "second one",
-    "third one",
-    "my name is",
-)
-_DENTAL_CHANGE_PATTERN = re.compile(
-    r"\b(?:make it|move it|change it|reschedule|switch to|actually|instead|what about|how about)\b.*"
-    r"\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|tomorrow|today|day after|morning|afternoon|evening|"
-    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
-)
-_ORDINAL_SELECTION_PATTERN = re.compile(
-    r"\b(?:first|second|third|fourth|fifth|last|option\s*[1-5]|number\s*[1-5]|slot\s*[1-5]|"
-    r"the\s+[1-5](?:st|nd|rd|th)|one\s+at)\b"
-)
-_TIME_OR_DATE_REPLY_PATTERN = re.compile(
-    r"\b(?:\d{1,2}(?::\d{2})?\s*(?:am|pm)|o'?clock|tomorrow|today|day after|morning|afternoon|evening|"
-    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
-)
-_NAME_PROMPT_PATTERN = re.compile(
-    r"\b(?:your name|what name|full name|whose name|under what name|name for the|name please|who is this for)\b"
-)
-_PHONE_PROMPT_PATTERN = re.compile(
-    r"\b(?:phone number|contact number|mobile number|your number|reach you)\b"
-)
-_PHONE_REPLY_PATTERN = re.compile(r"^\+?[\d\s\-()]{7,15}$")
-_FILTER_PROMPT_PATTERN = re.compile(
-    r"\b(?:budget|price range|which city|which area|which location|how many bedrooms|how many bhk|location)\b"
-)
-_CONFIRM_OR_DECLINE_PATTERN = re.compile(
-    r"^(?:yes|yeah|yep|sure|okay|ok|alright|please|go ahead|confirm|book it|confirm it|"
-    r"no|nope|nah|don't book|do not book|cancel|cancel it|never mind|nevermind|forget it)\b"
-)
-_STRUCTURED_FILTER_PATTERN = re.compile(
-    r"\b(?:under|below|around|up to|budget|max|within)\s+(?:₹|\$|rs\.?\s*)?\d+(?:\.\d+)?\s*(?:lakh|lakhs|lac|crore|crores|cr|k|m)?\b"
-    r"|\b\d+\s*(?:bhk|bedroom|bedrooms|bed|beds)\b"
-)
-_TOOL_ONLY_PROPERTY_HINTS = (
-    "bhk",
-    "bedroom",
-    "bedrooms",
-    "apartment",
-    "apartments",
-    "property",
-    "properties",
-    "listing",
-    "listings",
-    "lakh",
-    "crore",
-    "guwahati",
-    "bengaluru",
-    "bangalore",
-    "hyderabad",
-    "parking",
-    "still available",
-    "second one",
-    "first one",
-    "how large",
-)
 
 
 def is_tool_only_query(
