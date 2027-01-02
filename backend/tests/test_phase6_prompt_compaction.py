@@ -101,8 +101,11 @@ def test_phase3_and_phase4_behavioral_rules_preserved() -> None:
     # RAG completeness & fresh availability
     assert "search_knowledge" in low
     assert "multi-part" in low
+    assert "never answer clinic hours" in low
     assert "check_appointment_availability" in low
+    assert "never repeat previously listed slots" in low
     assert "cancellation" in low
+    assert "never ask the caller to read it out" in low
 
     # No fabricated booking claims & backend approval summary
     assert "prepare" in low
@@ -232,9 +235,11 @@ def test_stale_knowledge_compacted_while_current_and_booking_tools_preserved(pro
     by_tc_id = {m["tool_call_id"]: m for m in sanitized if m.get("role") == "tool"}
 
     old_rag = json.loads(by_tc_id["tc_rag_old"]["content"])
+    assert old_rag["status"] == "omitted"
     assert old_rag["compacted"] is True
     assert old_rag["evidence"] == []
     assert "sources" not in old_rag
+    assert "evidence cleared" in old_rag["note"].lower()
     assert "call search_knowledge again" in old_rag["note"].lower()
     assert len(by_tc_id["tc_rag_old"]["content"]) < len(old_rag_payload) // 4
 

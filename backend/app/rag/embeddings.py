@@ -5,13 +5,22 @@ Formats documents and queries using task-specific prompts verified against
 validation: exact dimension count, finite numeric values, and non-zero norm.
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import math
 import random
+import time
+from array import array
+from collections import OrderedDict
 from collections.abc import Sequence
+from typing import TYPE_CHECKING, Any
 
 import httpx
+
+if TYPE_CHECKING:
+    from app.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +28,82 @@ _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _DEFAULT_MAX_RETRIES = 2
 _DEFAULT_BASE_BACKOFF_SECONDS = 0.4
 _DEFAULT_CONCURRENCY = 2
+_DEFAULT_QUERY_CACHE_MAXSIZE = 128
+_DEFAULT_QUERY_CACHE_TTL_SECONDS = 1800.0
+
+
+def normalize_query_for_cache(query: str) -> str:
+    """Normalize query text so trivial whitespace/case differences share a cache entry."""
+    return " ".join(query.strip().lower().split())
+
+
+class QueryEmbeddingCache:
+    """Bounded, TTL-aware in-memory LRU cache for query embeddings only.
+
+    Stores vectors compactly as ``array('f')`` (4 bytes/float; 128 × 768-d ≈ 384 KiB payload).
+    Keys are ``(model, dimensions, normalized_query)``. Tenant isolation is never bypassed
+    because RLS is enforced strictly during SQL retrieval.
+    """
+
+    def __init__(
+        self,
+        *,
+        maxsize: int = _DEFAULT_QUERY_CACHE_MAXSIZE,
+        ttl_seconds: float = _DEFAULT_QUERY_CACHE_TTL_SECONDS,
+    ) -> None:
+        self._maxsize = max(0, int(maxsize))
+        self._ttl_seconds = max(0.0, float(ttl_seconds))
+        self._entries: OrderedDict[tuple[str, int, str], tuple[float, array[float]]] = OrderedDict()
+
+    @property
+    def maxsize(self) -> int:
+        return self._maxsize
+
+    @property
+    def ttl_seconds(self) -> float:
+        return self._ttl_seconds
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    @staticmethod
+    def make_key(model: str, dimensions: int, query: str) -> tuple[str, int, str]:
+        return (model, int(dimensions), normalize_query_for_cache(query))
+
+    def get(self, model: str, dimensions: int, query: str) -> list[float] | None:
+        if self._maxsize <= 0 or self._ttl_seconds <= 0.0:
+            return None
+        norm = normalize_query_for_cache(query)
+        if not norm:
+            return None
+        key = (model, int(dimensions), norm)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        expires_at, compact = entry
+        if time.monotonic() >= expires_at:
+            self._entries.pop(key, None)
+            return None
+        self._entries.move_to_end(key)
+        return list(compact)
+
+    def set(self, model: str, dimensions: int, query: str, vector: Sequence[float]) -> None:
+        if self._maxsize <= 0 or self._ttl_seconds <= 0.0:
+            return
+        norm = normalize_query_for_cache(query)
+        if not norm or not vector:
+            return
+        key = (model, int(dimensions), norm)
+        compact = array("f", vector)
+        expires_at = time.monotonic() + self._ttl_seconds
+        if key in self._entries:
+            self._entries.move_to_end(key)
+        self._entries[key] = (expires_at, compact)
+        while len(self._entries) > self._maxsize:
+            self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        self._entries.clear()
 
 
 class EmbeddingError(RuntimeError):
@@ -83,6 +168,9 @@ class GeminiEmbeddingClient:
         timeout_seconds: float = 10.0,
         max_retries: int = _DEFAULT_MAX_RETRIES,
         http_client: httpx.AsyncClient | None = None,
+        cache_maxsize: int = _DEFAULT_QUERY_CACHE_MAXSIZE,
+        cache_ttl_seconds: float = _DEFAULT_QUERY_CACHE_TTL_SECONDS,
+        query_cache: QueryEmbeddingCache | None = None,
     ) -> None:
         self._api_key = api_key
         self._model = model
@@ -91,8 +179,17 @@ class GeminiEmbeddingClient:
         self._max_retries = max_retries
         self._external_client = http_client
         self._query_client: httpx.AsyncClient | None = None
+        self._query_cache = (
+            query_cache
+            if query_cache is not None
+            else QueryEmbeddingCache(maxsize=cache_maxsize, ttl_seconds=cache_ttl_seconds)
+        )
 
-    async def close(self) -> None:
+    @property
+    def query_cache(self) -> QueryEmbeddingCache:
+        return self._query_cache
+
+    async def aclose(self) -> None:
         """Close the lazily reused query HTTP client if one was created."""
         if self._query_client is not None:
             client = self._query_client
@@ -101,6 +198,10 @@ class GeminiEmbeddingClient:
                 await client.aclose()
             except Exception:
                 pass
+
+    async def close(self) -> None:
+        """Alias for ``aclose()``."""
+        await self.aclose()
 
     @property
     def model(self) -> str:
@@ -215,17 +316,32 @@ class GeminiEmbeddingClient:
         assert last_error is not None
         raise last_error
 
-    async def embed_query(self, query: str) -> list[float]:
-        """Generate exactly one validated query embedding (fail-fast, no retries on voice hot path)."""
+    async def embed_query_with_cache_info(self, query: str) -> tuple[list[float], bool]:
+        """Generate or retrieve a cached query embedding, returning ``(vector, cache_hit)``.
+
+        Failed or empty embedding calls are never cached.
+        """
+        cached = self._query_cache.get(self._model, self._dimensions, query)
+        if cached is not None:
+            return cached, True
+
         formatted = format_query_text(query)
         if self._external_client is not None:
-            return await self._embed_single(formatted, self._external_client, max_retries=0)
-        if self._query_client is None or self._query_client.is_closed:
-            self._query_client = httpx.AsyncClient(
-                timeout=self._timeout_seconds,
-                limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
-            )
-        return await self._embed_single(formatted, self._query_client, max_retries=0)
+            vec = await self._embed_single(formatted, self._external_client, max_retries=0)
+        else:
+            if self._query_client is None or self._query_client.is_closed:
+                self._query_client = httpx.AsyncClient(
+                    timeout=self._timeout_seconds,
+                    limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
+                )
+            vec = await self._embed_single(formatted, self._query_client, max_retries=0)
+        self._query_cache.set(self._model, self._dimensions, query, vec)
+        return vec, False
+
+    async def embed_query(self, query: str) -> list[float]:
+        """Generate exactly one validated query embedding (fail-fast, no retries on voice hot path)."""
+        vec, _ = await self.embed_query_with_cache_info(query)
+        return vec
 
     async def embed_documents(
         self,
@@ -262,3 +378,279 @@ class GeminiEmbeddingClient:
             ordered[idx] = vec
         assert all(v is not None for v in ordered)
         return [v for v in ordered if v is not None]
+
+
+class CloudflareEmbeddingClient:
+    """Async REST client for Cloudflare Workers AI 768-d embeddings.
+
+    Sends ``{"text": [...], "pooling": self.pooling}`` and shares the bounded
+    in-memory ``QueryEmbeddingCache``. Cache keys include ``cloudflare:{model}:{pooling}``
+    so vectors never collide across providers or pooling modes.
+    """
+
+    def __init__(
+        self,
+        *,
+        account_id: str,
+        api_token: str,
+        model: str = "@cf/baai/bge-base-en-v1.5",
+        pooling: str = "cls",
+        dimensions: int = 768,
+        timeout_seconds: float = 10.0,
+        max_retries: int = _DEFAULT_MAX_RETRIES,
+        http_client: httpx.AsyncClient | None = None,
+        cache_maxsize: int = _DEFAULT_QUERY_CACHE_MAXSIZE,
+        cache_ttl_seconds: float = _DEFAULT_QUERY_CACHE_TTL_SECONDS,
+        query_cache: QueryEmbeddingCache | None = None,
+    ) -> None:
+        self._account_id = account_id.strip()
+        self._api_token = api_token.strip()
+        self._model = model.strip()
+        self._pooling = pooling.strip().lower()
+        self._dimensions = int(dimensions)
+        self._timeout_seconds = timeout_seconds
+        self._max_retries = max_retries
+        self._external_client = http_client
+        self._query_client: httpx.AsyncClient | None = None
+        self._query_cache = (
+            query_cache
+            if query_cache is not None
+            else QueryEmbeddingCache(maxsize=cache_maxsize, ttl_seconds=cache_ttl_seconds)
+        )
+
+    @property
+    def query_cache(self) -> QueryEmbeddingCache:
+        return self._query_cache
+
+    @property
+    def model(self) -> str:
+        return self._model
+
+    @property
+    def pooling(self) -> str:
+        return self._pooling
+
+    @property
+    def dimensions(self) -> int:
+        return self._dimensions
+
+    @property
+    def _cache_namespace(self) -> str:
+        return f"cloudflare:{self._model}:{self._pooling}"
+
+    async def aclose(self) -> None:
+        """Close the lazily reused query HTTP client if one was created."""
+        if self._query_client is not None:
+            client = self._query_client
+            self._query_client = None
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+    async def close(self) -> None:
+        """Alias for ``aclose()`` matching ``GeminiEmbeddingClient.close()``."""
+        await self.aclose()
+
+    def _endpoint(self) -> str:
+        return (
+            f"https://api.cloudflare.com/client/v4/accounts/"
+            f"{self._account_id}/ai/run/{self._model}"
+        )
+
+    async def _post_batch(
+        self,
+        client: httpx.AsyncClient,
+        texts: list[str],
+        *,
+        max_retries: int | None = None,
+    ) -> list[list[float]]:
+        if not texts or any(not t.strip() for t in texts):
+            raise EmbeddingError("empty_embedding_input", "Cannot embed empty text.")
+
+        payload: dict[str, Any] = {"text": texts, "pooling": self._pooling}
+        retries = self._max_retries if max_retries is None else max(0, max_retries)
+        last_error: EmbeddingError | None = None
+
+        for attempt in range(retries + 1):
+            try:
+                resp = await client.post(
+                    self._endpoint(),
+                    headers={
+                        "Authorization": f"Bearer {self._api_token}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                    timeout=self._timeout_seconds,
+                )
+            except (httpx.TimeoutException, TimeoutError):
+                last_error = EmbeddingError(
+                    "embedding_timeout",
+                    "Embedding provider timed out.",
+                    retryable=True,
+                )
+            except httpx.HTTPError as exc:
+                logger.warning(
+                    "cloudflare_embedding_http_error",
+                    extra={"exception_type": type(exc).__name__},
+                )
+                last_error = EmbeddingError(
+                    "embedding_unavailable",
+                    "Embedding provider is temporarily unavailable.",
+                    retryable=True,
+                )
+            else:
+                if resp.status_code == 200:
+                    try:
+                        body = resp.json()
+                        raw_data = body["result"]["data"]
+                    except Exception as exc:
+                        raise EmbeddingError(
+                            "malformed_embedding_response",
+                            "Embedding provider returned an invalid payload.",
+                        ) from exc
+                    if not isinstance(raw_data, list) or len(raw_data) != len(texts):
+                        raise EmbeddingError(
+                            "malformed_embedding_response",
+                            "Embedding provider returned an unexpected batch size.",
+                        )
+                    return [
+                        validate_embedding_vector(v, expected_dimensions=self._dimensions)
+                        for v in raw_data
+                    ]
+
+                if resp.status_code in (401, 403):
+                    raise EmbeddingError(
+                        "embedding_auth_failed",
+                        "Embedding provider authentication failed.",
+                        retryable=False,
+                    )
+                if resp.status_code in (400, 404):
+                    raise EmbeddingError(
+                        "embedding_bad_request",
+                        "Embedding request was rejected by provider.",
+                        retryable=False,
+                    )
+                if resp.status_code in _RETRYABLE_STATUS_CODES:
+                    retry_after_raw = resp.headers.get("Retry-After")
+                    delay = _DEFAULT_BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(0.0, 0.2)
+                    if retry_after_raw:
+                        try:
+                            delay = min(max(float(retry_after_raw), 0.1), 5.0)
+                        except ValueError:
+                            pass
+                    last_error = EmbeddingError(
+                        "embedding_rate_limited" if resp.status_code == 429 else "embedding_unavailable",
+                        "Embedding provider is temporarily rate limited or unavailable.",
+                        retryable=True,
+                    )
+                    if attempt < retries:
+                        await asyncio.sleep(delay)
+                        continue
+                else:
+                    raise EmbeddingError(
+                        "embedding_provider_error",
+                        f"Embedding provider returned status {resp.status_code}.",
+                        retryable=False,
+                    )
+
+            if attempt < retries and last_error is not None and last_error.retryable:
+                delay = _DEFAULT_BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(0.0, 0.2)
+                await asyncio.sleep(delay)
+
+        assert last_error is not None
+        raise last_error
+
+    async def embed_query_with_cache_info(self, query: str) -> tuple[list[float], bool]:
+        """Generate or retrieve a cached query embedding, returning ``(vector, cache_hit)``.
+
+        Never falls back to Gemini embeddings and never caches failures/empty inputs.
+        """
+        cleaned = query.strip()
+        if not cleaned:
+            raise EmbeddingError("empty_embedding_input", "Cannot embed empty text.")
+
+        cached = self._query_cache.get(self._cache_namespace, self._dimensions, cleaned)
+        if cached is not None:
+            return cached, True
+
+        if self._external_client is not None:
+            vecs = await self._post_batch(self._external_client, [cleaned], max_retries=0)
+        else:
+            if self._query_client is None or self._query_client.is_closed:
+                self._query_client = httpx.AsyncClient(
+                    timeout=self._timeout_seconds,
+                    limits=httpx.Limits(max_connections=2, max_keepalive_connections=1),
+                )
+            vecs = await self._post_batch(self._query_client, [cleaned], max_retries=0)
+
+        vec = vecs[0]
+        self._query_cache.set(self._cache_namespace, self._dimensions, cleaned, vec)
+        return vec, False
+
+    async def embed_query(self, query: str) -> list[float]:
+        """Generate one validated query embedding (fail-fast, no retries on voice hot path)."""
+        vec, _ = await self.embed_query_with_cache_info(query)
+        return vec
+
+    async def embed_documents(
+        self,
+        items: Sequence[tuple[str, str]],
+        *,
+        batch_size: int = 16,
+    ) -> list[list[float]]:
+        """Generate one validated embedding per ``(title, content)`` pair.
+
+        Preserves input order strictly and never populates the query cache.
+        """
+        if not items:
+            return []
+
+        texts = [
+            f"{(title or 'Untitled').strip()}\n\n{content.strip()}"
+            if (title or "").strip()
+            else content.strip()
+            for title, content in items
+        ]
+        step = max(1, int(batch_size))
+        vectors: list[list[float]] = []
+
+        if self._external_client is not None:
+            for start in range(0, len(texts), step):
+                vectors.extend(await self._post_batch(self._external_client, texts[start : start + step]))
+        else:
+            async with httpx.AsyncClient(timeout=self._timeout_seconds) as client:
+                for start in range(0, len(texts), step):
+                    vectors.extend(await self._post_batch(client, texts[start : start + step]))
+
+        return vectors
+
+
+EmbeddingClient = GeminiEmbeddingClient | CloudflareEmbeddingClient
+
+
+def build_embedding_client(
+    settings: Settings,
+    *,
+    http_client: httpx.AsyncClient | None = None,
+) -> EmbeddingClient | None:
+    """Create the configured embedding client without mixing provider vector spaces."""
+    if settings.embedding_provider == "cloudflare" and settings.is_cloudflare_configured:
+        return CloudflareEmbeddingClient(
+            account_id=settings.cloudflare_account_id.get_secret_value(),  # type: ignore[union-attr]
+            api_token=settings.cloudflare_api_token.get_secret_value(),  # type: ignore[union-attr]
+            model=settings.cloudflare_embedding_model,
+            pooling=settings.cloudflare_embedding_pooling,
+            dimensions=settings.embedding_dimensions,
+            timeout_seconds=settings.gemini_embedding_timeout_seconds,
+            http_client=http_client,
+        )
+    if settings.is_gemini_configured:
+        return GeminiEmbeddingClient(
+            api_key=settings.gemini_api_key.get_secret_value(),  # type: ignore[union-attr]
+            model=settings.gemini_embedding_model,
+            dimensions=settings.gemini_embedding_dimensions,
+            timeout_seconds=settings.gemini_embedding_timeout_seconds,
+            http_client=http_client,
+        )
+    return None

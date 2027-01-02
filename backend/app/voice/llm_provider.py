@@ -930,13 +930,13 @@ def compact_historical_knowledge_results(
         if not has_bulk:
             continue
         compacted = {
-            "status": parsed.get("status"),
+            "status": "omitted",
             "evidence_sufficient": parsed.get("evidence_sufficient"),
             "evidence_status": parsed.get("evidence_status"),
             "evidence": [],
             "compacted": True,
             "summary": parsed.get("summary") or f"{len(ev) if isinstance(ev, list) else 0} evidence excerpt(s)",
-            "note": "prior search result omitted; call search_knowledge again if needed",
+            "note": "Evidence cleared. Call search_knowledge again before answering any clinic fact question.",
         }
         new_msg = dict(m)
         new_msg["content"] = json.dumps(compacted, default=str)

@@ -23,7 +23,7 @@ from app.api.voice import router as voice_router
 from app.auth import JWTVerifier
 from app.config import Settings, get_settings
 from app.db.session import DatabaseManager
-from app.rag.embeddings import GeminiEmbeddingClient
+from app.rag.embeddings import CloudflareEmbeddingClient, build_embedding_client
 from app.rag.ingestion import DocumentIngestionCoordinator
 from app.rag.retrieval import HybridRetriever
 from app.rag.storage import SupabaseStorageClient
@@ -107,7 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         db = DatabaseManager(cfg)
         jwt_verifier = JWTVerifier(cfg)
         storage = SupabaseStorageClient(cfg)
-        gemini_http_client = (
+        embedding_http_client = (
             httpx.AsyncClient(
                 limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
                 timeout=httpx.Timeout(
@@ -117,18 +117,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     pool=5.0,
                 ),
             )
-            if cfg.is_gemini_configured
+            if (cfg.embedding_provider == "cloudflare" and cfg.is_cloudflare_configured)
+            or cfg.is_gemini_configured
             else None
         )
-        embedder = (
-            GeminiEmbeddingClient(
-                api_key=cfg.gemini_api_key.get_secret_value(),  # type: ignore[union-attr]
-                model=cfg.gemini_embedding_model,
-                dimensions=cfg.gemini_embedding_dimensions,
-                timeout_seconds=cfg.gemini_embedding_timeout_seconds,
-                http_client=gemini_http_client,
-            )
-            if cfg.is_gemini_configured
+        embedder = build_embedding_client(cfg, http_client=embedding_http_client)
+        active_embedding_provider = (
+            "cloudflare"
+            if isinstance(embedder, CloudflareEmbeddingClient)
+            else "gemini"
+            if embedder is not None
             else None
         )
         ingestion_coordinator = DocumentIngestionCoordinator(
@@ -208,6 +206,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "auth_configured": cfg.is_auth_configured,
                 "storage_configured": storage.is_configured,
                 "gemini_configured": cfg.is_gemini_configured,
+                "embedding_provider": active_embedding_provider,
+                "embedding_model": embedder.model if embedder is not None else None,
                 "rag_enabled": cfg.rag_enabled,
             },
         )
@@ -219,8 +219,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await telemetry_tracker.wait_all(
                 timeout_seconds=cfg.telemetry_write_timeout_seconds + 2.0,
             )
-            if gemini_http_client is not None:
-                await gemini_http_client.aclose()
+            if embedder is not None:
+                await embedder.aclose()
+            if embedding_http_client is not None:
+                await embedding_http_client.aclose()
             await db.dispose()
             logger.info("app_shutdown")
 

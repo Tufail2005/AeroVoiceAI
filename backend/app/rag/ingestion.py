@@ -17,7 +17,7 @@ from app.config import Settings
 from app.db.models import Document, DocumentChunk
 from app.db.session import DatabaseManager, set_transaction_identity
 from app.rag.chunking import chunk_document
-from app.rag.embeddings import EmbeddingError, GeminiEmbeddingClient
+from app.rag.embeddings import EmbeddingClient, EmbeddingError, build_embedding_client
 from app.rag.extraction import ExtractionError, extract_document
 from app.rag.storage import StorageError, SupabaseStorageClient
 
@@ -33,7 +33,7 @@ class DocumentIngestionCoordinator:
         settings: Settings,
         db: DatabaseManager,
         storage: SupabaseStorageClient,
-        embedder: GeminiEmbeddingClient | None = None,
+        embedder: EmbeddingClient | None = None,
     ) -> None:
         self._settings = settings
         self._db = db
@@ -89,20 +89,16 @@ class DocumentIngestionCoordinator:
             await asyncio.gather(*self._tasks, return_exceptions=True)
             self._tasks.clear()
 
-    def _get_embedder(self) -> GeminiEmbeddingClient:
+    def _get_embedder(self) -> EmbeddingClient:
         if self._embedder is not None:
             return self._embedder
-        if not self._settings.is_gemini_configured:
+        embedder = build_embedding_client(self._settings)
+        if embedder is None:
             raise EmbeddingError(
                 "embedding_unconfigured",
-                "Gemini API key is not configured for embeddings.",
+                "No embedding provider credentials are configured.",
             )
-        return GeminiEmbeddingClient(
-            api_key=self._settings.gemini_api_key.get_secret_value(),  # type: ignore[union-attr]
-            model=self._settings.gemini_embedding_model,
-            dimensions=self._settings.gemini_embedding_dimensions,
-            timeout_seconds=self._settings.gemini_embedding_timeout_seconds,
-        )
+        return embedder
 
     async def _mark_failed(
         self,

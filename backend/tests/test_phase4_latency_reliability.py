@@ -652,6 +652,108 @@ async def test_stale_generation_rejection_and_interrupted_ack_cleanup():
     assert metrics.is_generation_terminal_or_stale(gen1.generation_id) is True
 
 
+@pytest.mark.asyncio
+async def test_cancel_appointment_resolves_omitted_or_stt_truncated_session_booking():
+    """Omitted or STT-truncated ref ('AVA58' -> 'AV-A58430') resolves unique active session booking."""
+    import uuid
+    from app.tools.confirmation import SessionToolMemory
+    from app.tools.execution import ToolExecutor
+
+    def _make_executor():
+        mem = SessionToolMemory(
+            session_id="sess-cancel-1",
+            user_id=str(uuid.uuid4()),
+            organization_id=str(uuid.uuid4()),
+            agent_id=str(uuid.uuid4()),
+        )
+        ex = ToolExecutor(
+            db=None,
+            user_id=uuid.UUID(mem.user_id),
+            organization_id=uuid.UUID(mem.organization_id),
+            agent_id=uuid.UUID(mem.agent_id),
+            enabled_tools={"check_appointment_availability", "book_appointment", "cancel_appointment"},
+            memory=mem,
+        )
+        return ex, mem
+
+    def _add_booking(mem: SessionToolMemory, ref: str, slot_id: str) -> None:
+        mem.record_session_booking(
+            {
+                "booking_reference": ref,
+                "slot_id": slot_id,
+                "session_id": mem.session_id,
+                "patient_name": "Asha Rao",
+                "doctor": "Dr. Priya",
+                "service": "Dental cleaning",
+                "date": "2027-01-03",
+                "start_time": "10:00",
+                "end_time": "10:30",
+            }
+        )
+
+    # 1. Unique booking + STT-truncated prefix "AVA58" -> resolves to AV-A58430 proposal.
+    ex, mem = _make_executor()
+    _add_booking(mem, "AV-A58430", "slot_1")
+    res_prefix = await ex.execute_llm_tool(
+        tool_name="cancel_appointment",
+        tool_call_id="tc_cxl_1",
+        raw_arguments={"booking_reference": "AVA58"},
+        turn_id="18",
+    )
+    assert res_prefix["status"] == "cancellation_confirmation_required"
+    assert res_prefix["confirmation"]["booking_reference"] == "AV-A58430"
+
+    # 2. Unique booking + omitted booking_reference -> resolves to AV-A58430 proposal.
+    ex2, mem2 = _make_executor()
+    _add_booking(mem2, "AV-A58430", "slot_1")
+    res_omitted = await ex2.execute_llm_tool(
+        tool_name="cancel_appointment",
+        tool_call_id="tc_cxl_2",
+        raw_arguments={},
+        turn_id="16",
+    )
+    assert res_omitted["status"] == "cancellation_confirmation_required"
+    assert res_omitted["confirmation"]["booking_reference"] == "AV-A58430"
+
+    # 3. Unknown/cross-session reference is still rejected even when another booking exists.
+    res_other = await ex2.execute_llm_tool(
+        tool_name="cancel_appointment",
+        tool_call_id="tc_cxl_3",
+        raw_arguments={"booking_reference": "AV-999999"},
+        turn_id="17",
+    )
+    assert res_other["status"] == "unauthorized_target"
+
+    # 4. No booking in session -> omitted or unknown ref is rejected as unauthorized_target.
+    ex_empty, _ = _make_executor()
+    res_empty = await ex_empty.execute_llm_tool(
+        tool_name="cancel_appointment",
+        tool_call_id="tc_cxl_4",
+        raw_arguments={},
+        turn_id="10",
+    )
+    assert res_empty["status"] == "unauthorized_target"
+
+    # 5. Multiple active bookings with ambiguous prefix or omitted ref -> rejected safely.
+    ex_multi, mem_multi = _make_executor()
+    _add_booking(mem_multi, "AV-A58430", "slot_1")
+    _add_booking(mem_multi, "AV-A58999", "slot_2")
+    res_ambig = await ex_multi.execute_llm_tool(
+        tool_name="cancel_appointment",
+        tool_call_id="tc_cxl_5",
+        raw_arguments={"booking_reference": "AVA58"},
+        turn_id="11",
+    )
+    assert res_ambig["status"] == "unauthorized_target"
+    res_multi_omitted = await ex_multi.execute_llm_tool(
+        tool_name="cancel_appointment",
+        tool_call_id="tc_cxl_6",
+        raw_arguments={},
+        turn_id="12",
+    )
+    assert res_multi_omitted["status"] == "unauthorized_target"
+
+
 async def _append(lst: list, item: object) -> None:
     lst.append(item)
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -695,6 +696,7 @@ class ToolExecutor:
             selected_context_count=len(sources),
             evidence_status=evidence_status,
             query_embedding_ms=getattr(retrieval, "query_embedding_ms", 0.0),
+            query_embedding_cache_hit=bool(getattr(retrieval, "cache_hit", False)),
             pool_acquire_ms=getattr(retrieval, "pool_acquire_ms", 0.0),
             tx_init_ms=getattr(retrieval, "tx_init_ms", 0.0),
             rls_setup_ms=getattr(retrieval, "rls_setup_ms", 0.0),
@@ -1135,6 +1137,39 @@ class ToolExecutor:
             )
             return result
 
+    def _resolve_session_booking_for_cancel(self, raw_ref: str) -> Any:
+        """Resolve an exact, omitted, or STT-garbled prefix to a unique active session booking."""
+        ref = raw_ref.strip().upper()
+        if ref:
+            exact = self.memory.get_session_booking(ref)
+            if exact is not None:
+                return exact
+
+        active = [
+            rec
+            for rec in self.memory.session_bookings.values()
+            if rec.status == "confirmed"
+        ]
+        if not active:
+            return None
+
+        if not ref:
+            return active[0] if len(active) == 1 else None
+
+        norm_ref = re.sub(r"[^A-Z0-9]", "", ref)
+        if not norm_ref:
+            return active[0] if len(active) == 1 else None
+
+        # Normalized alphanumeric prefix match handles STT truncation like "AVA58" -> "AV-A58430".
+        prefix_matches = [
+            rec
+            for rec in active
+            if re.sub(r"[^A-Z0-9]", "", rec.booking_reference.upper()).startswith(norm_ref)
+        ]
+        if len(prefix_matches) == 1:
+            return prefix_matches[0]
+        return None
+
     async def _handle_initiate_cancellation(
         self,
         args: CancelAppointmentInput,
@@ -1144,7 +1179,7 @@ class ToolExecutor:
         source_user_transcript: str | None = None,
         source_user_turn_id: int | str | None = None,
     ) -> dict[str, Any]:
-        ref = args.booking_reference.strip().upper()
+        ref = (args.booking_reference or "").strip().upper()
         decision = args.decision or "propose"
 
         if decision == "decline":
@@ -1180,13 +1215,23 @@ class ToolExecutor:
                     "message": "That cancellation is already being processed.",
                     "summary": "Already executing",
                 }
-            if pending_cur.booking_reference != ref:
+            resolved_for_approve = self._resolve_session_booking_for_cancel(ref) if ref else None
+            target_matches = (
+                not ref
+                or pending_cur.booking_reference == ref
+                or (
+                    resolved_for_approve is not None
+                    and resolved_for_approve.booking_reference == pending_cur.booking_reference
+                )
+            )
+            if not target_matches:
                 return {
                     "status": "consent_unverified",
                     "confirmation": pending_cur.to_public_dict(),
                     "message": "I want to make sure we cancel the right appointment. Which booking would you like to cancel?",
                     "summary": "Cancellation target mismatch",
                 }
+            ref = pending_cur.booking_reference
             if not pending_cur.is_delivery_verified():
                 if pending_cur.delivery_status == "interrupted":
                     confirmed_count = sum(
@@ -1234,13 +1279,14 @@ class ToolExecutor:
                 generation_id=generation_id,
                 require_delivery_verified=True,
             )
-        booking = self.memory.get_session_booking(ref)
+        booking = self._resolve_session_booking_for_cancel(ref)
         if booking is None:
             return {
                 "status": "unauthorized_target",
                 "message": "I can only cancel appointments that were booked during this call.",
                 "summary": "Cross-session or unknown booking rejected",
             }
+        ref = booking.booking_reference
         if booking.status == "cancelled":
             return {
                 "status": "already_cancelled",

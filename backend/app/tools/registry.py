@@ -127,8 +127,9 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_name="cancel_appointment",
         display_name="Cancel appointment",
         description=(
-            "Prepare (do NOT commit) a cancellation for a session booking_reference. Call once target "
-            "is clear. Do not ask your own confirmation; backend speaks the approval summary."
+            "Prepare (do NOT commit) a cancellation. If booked this call, call immediately with that "
+            "booking_reference (or omit if single session booking)—do NOT ask caller to read it out. "
+            "Do not ask your own confirmation; backend speaks the approval summary."
         ),
         domain="dental",
         classification="confirmation_required",
@@ -139,7 +140,7 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         json_properties={
             "booking_reference": {
                 "type": "string",
-                "description": "Verified session booking_reference.",
+                "description": "Session booking_reference; omit if only one appointment was booked this call.",
             },
             "reason": {
                 "type": "string",
@@ -151,7 +152,7 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
                 "description": "Default 'propose'; 'approve'/'decline' only on clear reply to verified pending cancel.",
             },
         },
-        required_fields=("booking_reference",),
+        required_fields=(),
     ),
     "search_properties": ToolSpec(
         tool_name="search_properties",

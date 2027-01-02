@@ -93,9 +93,13 @@ class Settings(BaseSettings):
     stt_custom_vocabulary_max_terms: int = Field(default=64, ge=0, le=200)
     stt_audio_queue_max_frames: int = Field(default=50, ge=10, le=200)
 
-    # Cloudflare Workers AI (Milestone 7.2.7)
+    # Cloudflare Workers AI (Milestone 7.2.7 / Phase 5 embeddings)
     cloudflare_account_id: SecretStr | None = None
     cloudflare_api_token: SecretStr | None = None
+    embedding_provider: Literal["cloudflare", "gemini"] = "cloudflare"
+    cloudflare_embedding_model: str = "@cf/baai/bge-base-en-v1.5"
+    cloudflare_embedding_pooling: Literal["cls", "mean"] = "cls"
+    embedding_dimensions: int = Field(default=768, ge=64, le=3072)
 
     # Groq
     groq_api_key: SecretStr | None = None
@@ -399,6 +403,13 @@ class Settings(BaseSettings):
     @field_validator("stt_primary_provider", "stt_fallback_provider", mode="before")
     @classmethod
     def _normalize_stt_provider(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("embedding_provider", "cloudflare_embedding_pooling", mode="before")
+    @classmethod
+    def _normalize_embedding_settings(cls, value: object) -> object:
         if isinstance(value, str):
             return value.strip().lower()
         return value

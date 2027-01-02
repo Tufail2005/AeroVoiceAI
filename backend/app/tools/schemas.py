@@ -376,7 +376,7 @@ class CancelAppointmentInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    booking_reference: str = Field(..., min_length=1, max_length=40)
+    booking_reference: str | None = Field(default=None, max_length=40)
     reason: str | None = Field(default=None, max_length=200)
     decision: Literal["propose", "approve", "decline"] | None = Field(default=None)
 

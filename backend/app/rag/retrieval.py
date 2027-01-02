@@ -23,7 +23,7 @@ from app.db.session import (
     set_transaction_identity,
     set_transaction_identity_and_agent,
 )
-from app.rag.embeddings import EmbeddingError, GeminiEmbeddingClient
+from app.rag.embeddings import EmbeddingClient, EmbeddingError
 from app.rag.extraction import extract_numbers
 
 logger = logging.getLogger(__name__)
@@ -1163,7 +1163,7 @@ class HybridRetriever:
         self,
         *,
         db_manager: Any,
-        embedding_client: GeminiEmbeddingClient | None,
+        embedding_client: EmbeddingClient | None,
         top_k_candidates: int = 10,
         final_k: int = 5,
         rrf_k: int = 60,
@@ -1248,19 +1248,25 @@ class HybridRetriever:
         first_candidates_ms: float = 0.0
         sufficient_evidence_ms: float = 0.0
         degraded_mode: str | None = None
+        cache_hit = False
 
-        async def _run_embed() -> tuple[list[float] | None, float, str | None]:
+        async def _run_embed() -> tuple[list[float] | None, float, str | None, bool]:
             if precomputed_query_vector is not None:
-                return precomputed_query_vector, 0.0, None
+                return precomputed_query_vector, 0.0, None, False
             if self._embedder is None:
-                return None, 0.0, "embedding_unconfigured"
+                return None, 0.0, "embedding_unconfigured", False
             t0 = time.perf_counter()
             try:
-                vec = await self._embedder.embed_query(query)
-                return vec, round((time.perf_counter() - t0) * 1000.0, 2), None
+                embed_with_info = getattr(self._embedder, "embed_query_with_cache_info", None)
+                if callable(embed_with_info):
+                    vec, hit = await embed_with_info(query)
+                else:
+                    vec = await self._embedder.embed_query(query)
+                    hit = False
+                return vec, round((time.perf_counter() - t0) * 1000.0, 2), None, bool(hit)
             except EmbeddingError as exc:
                 logger.warning("retrieval_embedding_failed", extra={"error_code": exc.code})
-                return None, round((time.perf_counter() - t0) * 1000.0, 2), exc.code
+                return None, round((time.perf_counter() - t0) * 1000.0, 2), exc.code, False
 
         async def _run_fts() -> tuple[list[RetrievedChunk], float, float, float, float, float]:
             t_acq0 = time.perf_counter()
@@ -1313,7 +1319,7 @@ class HybridRetriever:
                 if mode == "hybrid":
                     # Start Gemini embedding immediately, CONCURRENTLY with DB acquire + TX init +
                     # RLS setup + FTS execution. Never execute concurrent SQL on one asyncpg conn.
-                    embed_task: asyncio.Task[tuple[list[float] | None, float, str | None]] | None = None
+                    embed_task: asyncio.Task[tuple[list[float] | None, float, str | None, bool]] | None = None
                     if query_vec is None:
                         embed_task = asyncio.create_task(_run_embed())
                     try:
@@ -1330,7 +1336,7 @@ class HybridRetriever:
                                 if embed_task is not None:
                                     # By the time RLS/TX setup completes (~1135 ms remote),
                                     # concurrent Gemini embedding (~450 ms) is normally done.
-                                    query_vec, emb_ms, emb_error_code = await embed_task
+                                    query_vec, emb_ms, emb_error_code, cache_hit = await embed_task
                                     embed_task = None
                                 semantic_available = query_vec is not None
                                 if query_vec is not None:
@@ -1413,13 +1419,14 @@ class HybridRetriever:
                             except BaseException:
                                 pass
                 elif mode == "semantic":
-                    query_vec, emb_ms, emb_error_code = await _run_embed()
+                    query_vec, emb_ms, emb_error_code, cache_hit = await _run_embed()
                     if query_vec is None:
                         return RetrievalResult(
                             status="unavailable",
                             error_code=emb_error_code or "embedding_unavailable",
                             query_embedding_ms=emb_ms,
                             retrieval_total_ms=round((time.perf_counter() - total_start) * 1000.0, 2),
+                            cache_hit=cache_hit,
                         )
                     semantic_available = True
                     semantic_rows, pool_acquire_ms, tx_init_ms, rls_setup_ms, vec_ms, tx_cleanup_ms = await _run_vector(query_vec)
@@ -1488,6 +1495,7 @@ class HybridRetriever:
                     estimated_context_tokens=est_tokens,
                     adaptive_selection_reason=adapt_reason,
                     adaptive_signals=adapt_signals,
+                    cache_hit=cache_hit,
                 )
         except TimeoutError:
             logger.warning("retrieval_timeout")
