@@ -176,8 +176,9 @@ Agent instructions:
 
 {PLATFORM_VOICE_INSTRUCTIONS}{tool_rules}"""
 
-# Keep system prompt plus the most recent 24 non-system messages (~12 turns or ~6 tool turns).
-MAX_HISTORY_MESSAGES = 24
+# Keep system prompt plus the most recent 8 non-system messages (rolling window);
+# older durable facts (names, slot, booking ref) stay pinned in [SESSION STATE].
+MAX_HISTORY_MESSAGES = 8
 DEFAULT_USER_SPEECH_TIMEOUT_SECS = 0.6
 DEFAULT_INCOMPLETE_EXTRA_TIMEOUT_SECS = 0.9
 DEFAULT_MAX_TURN_WAIT_SECS = 2.5
@@ -424,6 +425,157 @@ def compact_historical_knowledge_results(messages: list[dict[str, Any]]) -> list
 
     compacted, _ = _compact_knowledge(messages)
     return compacted
+
+
+_CALLER_NAME_INTRO_RE = re.compile(
+    r"\b(?:my\s+name\s+is|i\s+am|i['’]m|this\s+is|call\s+me)\s+([A-Za-z][A-Za-z'-]{1,24}(?:\s+[A-Za-z][A-Za-z'-]{1,24})?)",
+    re.IGNORECASE,
+)
+_NON_NAME_WORDS = frozenset(
+    {
+        "a", "an", "the", "my", "your", "his", "her", "their", "our",
+        "booking", "calling", "looking", "asking", "checking", "trying",
+        "interested", "here", "there", "ready", "sorry", "good", "fine",
+        "okay", "ok", "sure", "yes", "no", "not", "just", "also", "very",
+        "really", "having", "wondering", "wanting", "needing", "going",
+        "back", "still", "free", "busy", "available", "new", "old", "in",
+        "at", "on", "for", "from", "with", "about", "that", "this", "it",
+    }
+)
+
+
+def extract_caller_name(text: str) -> str | None:
+    """Extract an explicit caller self-introduction name, keeping it separate from patient_name."""
+    if not text or not text.strip():
+        return None
+    for match in _CALLER_NAME_INTRO_RE.finditer(text):
+        words = match.group(1).strip().split()
+        # Trim trailing stop/non-name words (e.g. "I'm Mustak calling" -> "Mustak").
+        cleaned: list[str] = []
+        for w in words:
+            if w.lower().strip(".,!?") in _NON_NAME_WORDS:
+                break
+            cleaned.append(w.strip(".,!?"))
+        if cleaned:
+            return " ".join(w.capitalize() if w.islower() else w for w in cleaned)
+    return None
+
+
+_PATIENT_REL_RE = re.compile(
+    r"\b(?:for\s+)?my\s+(?:friend|brother|sister|son|daughter|mother|mom|father|dad|parent|wife|husband|spouse|partner|colleague)"
+    r"(?:['’]s\s+name\s+is)?\s+([A-Za-z][A-Za-z'-]{1,24}(?:\s+[A-Za-z][A-Za-z'-]{1,24})?)",
+    re.IGNORECASE,
+)
+_BOOKING_FOR_RE = re.compile(
+    r"\b(?:booking|book|appointment)(?:\s+is)?\s+for\s+([A-Za-z][A-Za-z'-]{1,24}(?:\s+[A-Za-z][A-Za-z'-]{1,24})?)",
+    re.IGNORECASE,
+)
+_PATIENT_STOP_WORDS = _NON_NAME_WORDS | frozenset(
+    {
+        "is", "was", "are", "has", "have", "had", "experiencing", "suffering",
+        "feeling", "feels", "needs", "need", "wants", "want", "called", "named",
+        "who", "and", "or", "to", "them", "him", "her", "me", "myself", "us",
+        "you", "yourself", "someone", "somebody", "friend", "brother", "sister",
+        "son", "daughter", "mother", "mom", "father", "dad", "parent", "wife",
+        "husband", "spouse", "partner", "colleague", "patient", "caller",
+        "doctor", "dr", "today", "tomorrow", "tonight", "yesterday",
+        "toothache", "pain", "checkup", "cleaning", "consultation",
+    }
+)
+
+
+def extract_patient_name(text: str) -> str | None:
+    """Extract an explicit third-party patient name, ignoring caller self-intros and placeholders."""
+    if not text or not text.strip():
+        return None
+    from app.tools.execution import _is_placeholder_patient_name
+
+    for pattern in (_PATIENT_REL_RE, _BOOKING_FOR_RE):
+        for match in pattern.finditer(text):
+            cleaned: list[str] = []
+            for w in match.group(1).strip().split():
+                token = w.strip(".,!?")
+                if token.lower() in _PATIENT_STOP_WORDS:
+                    break
+                cleaned.append(token)
+            if not cleaned:
+                continue
+            candidate = " ".join(w.capitalize() if w.islower() else w for w in cleaned)
+            if not _is_placeholder_patient_name(candidate):
+                return candidate
+    return None
+
+
+def _clean_state_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def build_session_state_block(
+    memory: Any = None,
+    *,
+    caller_name: str | None = None,
+    patient_name: str | None = None,
+    service: str | None = None,
+    preferred_date: str | None = None,
+    selected_slot: str | None = None,
+    active_booking_ref: str | None = None,
+) -> str:
+    """Build a compact, deterministic ``[SESSION STATE]`` block omitting empty fields."""
+    resolved_caller = _clean_state_value(caller_name)
+    resolved_patient = _clean_state_value(patient_name)
+    resolved_service = _clean_state_value(service)
+    resolved_date = _clean_state_value(preferred_date)
+    resolved_slot = _clean_state_value(selected_slot)
+    resolved_ref = _clean_state_value(active_booking_ref)
+
+    if memory is not None:
+        if resolved_caller is None:
+            resolved_caller = _clean_state_value(getattr(memory, "caller_name", None))
+
+        # Prefer active cancellation -> active booking proposal -> latest booking record.
+        pending_cancel = memory.active_cancellation() if hasattr(memory, "active_cancellation") else None
+        pending_book = memory.active_confirmation() if hasattr(memory, "active_confirmation") else None
+        bookings = list(getattr(memory, "session_bookings", {}).values())
+        confirmed_bookings = [b for b in bookings if getattr(b, "status", None) == "confirmed"]
+        latest_booking = confirmed_bookings[-1] if confirmed_bookings else (bookings[-1] if bookings else None)
+
+        source = pending_cancel or pending_book or latest_booking
+        if source is not None:
+            if resolved_patient is None:
+                resolved_patient = _clean_state_value(getattr(source, "patient_name", None))
+            if resolved_service is None:
+                resolved_service = _clean_state_value(getattr(source, "service", None))
+            if resolved_date is None:
+                resolved_date = _clean_state_value(getattr(source, "date", None))
+            if resolved_slot is None:
+                slot_id = _clean_state_value(getattr(source, "slot_id", None))
+                start_time = _clean_state_value(getattr(source, "start_time", None))
+                if slot_id and start_time:
+                    resolved_slot = f"{slot_id} ({start_time})"
+                else:
+                    resolved_slot = slot_id or start_time
+
+        if resolved_ref is None:
+            if pending_cancel is not None:
+                resolved_ref = _clean_state_value(getattr(pending_cancel, "booking_reference", None))
+            elif latest_booking is not None:
+                resolved_ref = _clean_state_value(getattr(latest_booking, "booking_reference", None))
+
+    fields = [
+        ("caller_name", resolved_caller),
+        ("patient_name", resolved_patient),
+        ("service", resolved_service),
+        ("preferred_date", resolved_date),
+        ("selected_slot", resolved_slot),
+        ("active_booking_ref", resolved_ref),
+    ]
+    lines = [f"{k}: {v}" for k, v in fields if v]
+    if not lines:
+        return ""
+    return "[SESSION STATE]\n" + "\n".join(lines)
 
 
 def trim_conversation_context(
@@ -1181,18 +1333,51 @@ class _PreLLMEventProcessor(FrameProcessor):
             if msgs and msgs[0].get("role") == "system"
             else ""
         )
+        self._caller_name: str | None = None
+        self._patient_name: str | None = None
 
-    def _refresh_session_state_system_note(self, context: LLMContext) -> None:
-        if self._tool_executor is None or not self._base_system_prompt:
+    def _refresh_session_state_system_note(
+        self, context: LLMContext, *, user_text: str = ""
+    ) -> None:
+        if not self._base_system_prompt:
             return
-        from app.tools.confirmation import format_session_state_note
-
-        note = format_session_state_note(getattr(self._tool_executor, "memory", None))
-        effective = (
-            f"{self._base_system_prompt}\n\n{note}"
-            if note
-            else self._base_system_prompt
+        if user_text:
+            detected_caller = extract_caller_name(user_text)
+            if detected_caller:
+                self._caller_name = detected_caller
+            detected_patient = extract_patient_name(user_text)
+            if detected_patient:
+                self._patient_name = detected_patient
+        memory = getattr(self._tool_executor, "memory", None) if self._tool_executor is not None else None
+        if memory is not None and self._patient_name:
+            mem_source = (
+                memory.active_cancellation()
+                or memory.active_confirmation()
+                or next(reversed(memory.session_bookings.values()), None)
+            )
+            mem_patient = _clean_state_value(getattr(mem_source, "patient_name", None)) if mem_source else None
+            if (
+                mem_patient
+                and mem_patient.lower().startswith(self._patient_name.lower())
+                and len(mem_patient) > len(self._patient_name)
+            ):
+                self._patient_name = mem_patient
+        state_block = build_session_state_block(
+            memory,
+            caller_name=self._caller_name,
+            patient_name=self._patient_name,
         )
+        legacy_note = ""
+        if memory is not None:
+            from app.tools.confirmation import format_session_state_note
+
+            legacy_note = format_session_state_note(memory)
+        parts = [self._base_system_prompt]
+        if state_block:
+            parts.append(state_block)
+        if legacy_note:
+            parts.append(legacy_note)
+        effective = "\n\n".join(parts)
         messages = list(context.get_messages())
         if messages and messages[0].get("role") == "system":
             if messages[0].get("content") != effective:
@@ -1429,7 +1614,7 @@ class _PreLLMEventProcessor(FrameProcessor):
             ):
                 return
 
-            self._refresh_session_state_system_note(frame.context)
+            self._refresh_session_state_system_note(frame.context, user_text=user_text)
             trim_conversation_context(frame.context)
             _tag_frame(frame, turn_id=rec.turn_id, generation_id=rec.generation_id)
             await self.push_frame(frame, direction)

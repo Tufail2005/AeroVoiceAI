@@ -277,3 +277,219 @@ def test_compact_helper_handles_sources_only_old_knowledge_payload() -> None:
     parsed = json.loads(compacted[2]["content"])
     assert parsed["compacted"] is True
     assert "sources" not in parsed
+
+
+def test_session_state_block_omits_empty_fields_and_preserves_turn1_ceiling() -> None:
+    """Empty/unset runtime state emits nothing so Turn 1 prompt size stays unchanged."""
+    from app.tools.confirmation import SessionToolMemory
+    from app.voice.pipeline import build_session_state_block
+
+    empty_mem = SessionToolMemory(
+        session_id="s-empty",
+        user_id="u1",
+        organization_id="o1",
+        agent_id="a1",
+    )
+    assert build_session_state_block(empty_mem) == ""
+    assert build_session_state_block(None, caller_name="   ", patient_name="") == ""
+
+    composed = compose_system_prompt(
+        _sample_agent(),
+        enabled_tools=DENTAL_TOOLS,
+        timezone_name="Asia/Kolkata",
+    )
+    tools_json = _serialize_tools(DENTAL_TOOLS)
+    state_block = build_session_state_block(empty_mem)
+    effective = f"{composed}\n\n{state_block}" if state_block else composed
+    assert effective == composed
+    assert len(effective) <= 2600
+    assert len(tools_json) <= 3000
+    assert len(effective) + len(tools_json) <= 5500
+
+    # Partial state includes only set fields and keeps caller_name distinct from patient_name.
+    partial = build_session_state_block(
+        None,
+        caller_name="Mustak",
+        patient_name="Tufail",
+        active_booking_ref="1001",
+    )
+    assert partial == (
+        "[SESSION STATE]\n"
+        "caller_name: Mustak\n"
+        "patient_name: Tufail\n"
+        "active_booking_ref: 1001"
+    )
+    assert "service:" not in partial
+    assert "preferred_date:" not in partial
+    assert "selected_slot:" not in partial
+
+
+def test_rolling_window_retains_pinned_session_state_and_tool_integrity() -> None:
+    """14+ message call trims to the recent window without losing names, ref, or tool pairs."""
+    from types import SimpleNamespace
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from app.tools.confirmation import SessionToolMemory
+    from app.voice.metrics import SessionMetrics
+    from app.voice.pipeline import (
+        MAX_HISTORY_MESSAGES,
+        _PreLLMEventProcessor,
+        extract_caller_name,
+        trim_conversation_context,
+    )
+
+    assert 6 <= MAX_HISTORY_MESSAGES <= 8
+    assert extract_caller_name("Hi, my name is Mustak calling about a visit.") == "Mustak"
+    assert extract_caller_name("I'm looking for prices.") is None
+
+    mem = SessionToolMemory(
+        session_id="s-roll",
+        user_id="u1",
+        organization_id="o1",
+        agent_id="a1",
+    )
+    mem.record_session_booking(
+        {
+            "booking_reference": "1001",
+            "slot_id": "slot_20270105_1000_priya",
+            "patient_name": "Tufail",
+            "doctor": "Dr. Priya Nair",
+            "service": "Dental cleaning",
+            "date": "2027-01-05",
+            "start_time": "10:00 AM",
+            "end_time": "11:00 AM",
+        }
+    )
+
+    # 14 non-system messages; index 6 from start (len-8) lands directly on a tool result.
+    messages = [
+        {"role": "system", "content": compose_system_prompt(_sample_agent(), enabled_tools=DENTAL_TOOLS)},
+        {"role": "user", "content": "Hi, my name is Mustak."},
+        {"role": "assistant", "content": "Hello Mustak! How can I help?"},
+        {"role": "user", "content": "Book dental cleaning for Tufail."},
+        {"role": "assistant", "content": "Checking slots for Tufail."},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "tc_book_1", "type": "function", "function": {"name": "book_appointment", "arguments": "{}"}}
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "tc_book_1",
+            "name": "book_appointment",
+            "content": json.dumps({"status": "booked", "booking_reference": "1001"}),
+        },
+        {"role": "assistant", "content": "Booked for Tufail. Reference 1001."},
+        {"role": "user", "content": "Where is the clinic?"},
+        {"role": "assistant", "content": "Maple Court, Indiranagar."},
+        {"role": "user", "content": "Is parking free?"},
+        {"role": "assistant", "content": "Two visitor spaces are behind the building."},
+        {"role": "user", "content": "Should I bring ID?"},
+        {"role": "assistant", "content": "Yes, bring a photo ID."},
+        {"role": "user", "content": "Thanks, what was my booking reference again?"},
+    ]
+    ctx = LLMContext(messages=messages)
+    proc = _PreLLMEventProcessor(
+        session_id="s-roll",
+        session_metrics=SessionMetrics(session_id="s-roll"),
+        context=ctx,
+        tool_executor=SimpleNamespace(memory=mem),
+    )
+
+    # Capture caller name from Turn 1 before it rolls off, then refresh + trim on Turn 14+.
+    proc._refresh_session_state_system_note(ctx, user_text="Hi, my name is Mustak.")
+    proc._refresh_session_state_system_note(ctx, user_text="Thanks, what was my booking reference again?")
+    trim_conversation_context(ctx)
+
+    trimmed = list(ctx.get_messages())
+    sys_content = str(trimmed[0]["content"])
+    non_sys = trimmed[1:]
+
+    # Older raw turn rolled off, but pinned [SESSION STATE] retains all key facts.
+    assert not any("my name is Mustak" in str(m.get("content") or "") for m in non_sys)
+    assert "[SESSION STATE]" in sys_content
+    assert "caller_name: Mustak" in sys_content
+    assert "patient_name: Tufail" in sys_content
+    assert "service: Dental cleaning" in sys_content
+    assert "preferred_date: 2027-01-05" in sys_content
+    assert "selected_slot: slot_20270105_1000_priya (10:00 AM)" in sys_content
+    assert "active_booking_ref: 1001" in sys_content
+    assert sys_content.count("[SESSION STATE]") == 1
+
+    # No orphan tool messages and every tool_call_id matches its assistant tool_calls entry.
+    assert non_sys[0]["role"] != "tool"
+    struct = describe_messages_structure(trimmed)
+    assert struct["tool_call_ids_matched"] is True
+
+
+def test_extract_patient_name_and_rolling_window_pinning() -> None:
+    """Third-party patient names stay distinct from caller_name and pinned past the 8-msg window."""
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from app.voice.metrics import SessionMetrics
+    from app.voice.pipeline import (
+        _PreLLMEventProcessor,
+        extract_caller_name,
+        extract_patient_name,
+        trim_conversation_context,
+    )
+
+    assert extract_caller_name("Hello Sarah, my name is Tufail Ahmed.") == "Tufail Ahmed"
+    assert extract_patient_name("Hello Sarah, my name is Tufail Ahmed.") is None
+    assert extract_patient_name("My friend Mustaq is experiencing toothache.") == "Mustaq"
+    assert extract_patient_name("For my friend Mustaq Ahmed.") == "Mustaq Ahmed"
+    assert extract_patient_name("Appointment for my sister Priya Nair tomorrow.") == "Priya Nair"
+    assert extract_patient_name("Booking for Rohan Verma.") == "Rohan Verma"
+    assert extract_patient_name("my friend's name is Mustaq Ahmed") == "Mustaq Ahmed"
+
+    # Placeholders / stop words must return None.
+    assert extract_patient_name("My friend is experiencing toothache.") is None
+    assert extract_patient_name("Book for him.") is None
+    assert extract_patient_name("Booking for myself.") is None
+    assert extract_patient_name("Appointment for tomorrow.") is None
+    assert extract_patient_name("For my brother who has pain.") is None
+    assert extract_patient_name("Book for a friend.") is None
+
+    # End-to-end pinning across 12 non-system messages (rolling past MAX_HISTORY_MESSAGES = 8).
+    messages = [
+        {"role": "system", "content": compose_system_prompt(_sample_agent(), enabled_tools=DENTAL_TOOLS)},
+        {"role": "user", "content": "Hello Sarah, my name is Tufail Ahmed."},
+        {"role": "assistant", "content": "Hello Tufail! How can I help?"},
+        {"role": "user", "content": "My friend Mustaq is experiencing toothache."},
+        {"role": "assistant", "content": "I can check slots for Mustaq."},
+        {"role": "user", "content": "Where is the clinic?"},
+        {"role": "assistant", "content": "Maple Court, Indiranagar."},
+        {"role": "user", "content": "What are your hours?"},
+        {"role": "assistant", "content": "Open 9 AM to 6 PM."},
+        {"role": "user", "content": "Is parking available?"},
+        {"role": "assistant", "content": "Yes, visitor spaces behind the building."},
+        {"role": "user", "content": "Do you take cards?"},
+        {"role": "assistant", "content": "Yes, cards and UPI."},
+        {"role": "user", "content": "Can you book a slot for him?"},
+    ]
+    ctx = LLMContext(messages=messages)
+    proc = _PreLLMEventProcessor(
+        session_id="s-pat",
+        session_metrics=SessionMetrics(session_id="s-pat"),
+        context=ctx,
+    )
+
+    proc._refresh_session_state_system_note(ctx, user_text="Hello Sarah, my name is Tufail Ahmed.")
+    proc._refresh_session_state_system_note(ctx, user_text="My friend Mustaq is experiencing toothache.")
+    proc._refresh_session_state_system_note(ctx, user_text="Can you book a slot for him?")
+    trim_conversation_context(ctx)
+
+    trimmed = list(ctx.get_messages())
+    sys_content = str(trimmed[0]["content"])
+    non_sys = trimmed[1:]
+
+    assert not any("Mustaq" in str(m.get("content") or "") for m in non_sys)
+    assert "[SESSION STATE]" in sys_content
+    assert "caller_name: Tufail Ahmed" in sys_content
+    assert "patient_name: Mustaq" in sys_content
+
+    # Explicit fuller-name update and explicit correction both overwrite the pinned value.
+    proc._refresh_session_state_system_note(ctx, user_text="His booking is for Mustaq Ahmed.")
+    assert proc._patient_name == "Mustaq Ahmed"
+    assert "patient_name: Mustaq Ahmed" in str(ctx.get_messages()[0]["content"])
+    assert "caller_name: Tufail Ahmed" in str(ctx.get_messages()[0]["content"])
