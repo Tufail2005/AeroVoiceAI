@@ -879,6 +879,72 @@ def describe_messages_structure(
     }
 
 
+def compact_historical_knowledge_results(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Compact bulky ``search_knowledge`` payloads in older completed turns.
+
+    Leaves the current/trailing turn untouched and never alters booking,
+    cancellation, or availability tool results. Preserves ``tool_call_id`` links.
+    """
+    last_answered_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        m = messages[idx]
+        if (
+            m.get("role") == "assistant"
+            and isinstance(m.get("content"), str)
+            and m["content"].strip()
+        ):
+            last_answered_idx = idx
+            break
+    if last_answered_idx <= 0:
+        return messages, 0
+
+    compacted_count = 0
+    out = list(messages)
+    for idx in range(last_answered_idx):
+        m = out[idx]
+        if m.get("role") != "tool":
+            continue
+        raw = m.get("content")
+        if not isinstance(raw, str):
+            continue
+        if m.get("name") != "search_knowledge" and '"evidence"' not in raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict) or parsed.get("compacted"):
+            continue
+        ev = parsed.get("evidence")
+        srcs = parsed.get("sources")
+        is_knowledge_payload = (
+            m.get("name") == "search_knowledge"
+            or "evidence_sufficient" in parsed
+            or "evidence_status" in parsed
+        )
+        if not is_knowledge_payload:
+            continue
+        has_bulk = (isinstance(ev, list) and bool(ev)) or (isinstance(srcs, list) and bool(srcs))
+        if not has_bulk:
+            continue
+        compacted = {
+            "status": parsed.get("status"),
+            "evidence_sufficient": parsed.get("evidence_sufficient"),
+            "evidence_status": parsed.get("evidence_status"),
+            "evidence": [],
+            "compacted": True,
+            "summary": parsed.get("summary") or f"{len(ev) if isinstance(ev, list) else 0} evidence excerpt(s)",
+            "note": "prior search result omitted; call search_knowledge again if needed",
+        }
+        new_msg = dict(m)
+        new_msg["content"] = json.dumps(compacted, default=str)
+        out[idx] = new_msg
+        compacted_count += 1
+    return (out, compacted_count) if compacted_count else (messages, 0)
+
+
 def sanitize_messages_for_provider(
     messages: list[dict[str, Any]],
     *,
@@ -890,6 +956,7 @@ def sanitize_messages_for_provider(
     """Sanitize and adapt conversation history for ``provider``.
 
     Fixes cross-provider serialization issues that cause Gemini HTTP 400:
+    - Compacts bulky ``search_knowledge`` payloads from older completed turns.
     - Attaches captured ``extra_content.google.thought_signature`` to Gemini ``tool_calls``.
     - Converts historical ``assistant`` + ``tool`` exchanges missing a Gemini
       ``thought_signature`` (e.g. produced during Gemini -> Groq failover) into
@@ -903,6 +970,7 @@ def sanitize_messages_for_provider(
     Returns ``(sanitized_messages, sanitized_diagnostics)``. Diagnostics NEVER
     include prompts, user transcripts, tool arguments, or credentials.
     """
+    messages, knowledge_compacted = compact_historical_knowledge_results(messages)
     out: list[dict[str, Any]] = []
     stats: dict[str, Any] = {
         "provider": provider,
@@ -913,6 +981,7 @@ def sanitize_messages_for_provider(
         "empty_msg_dropped": 0,
         "leading_tc_converted": 0,
         "consecutive_merged": 0,
+        "knowledge_results_compacted": knowledge_compacted,
         "trailing_tool_result_preserved": False,
     }
 

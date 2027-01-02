@@ -39,10 +39,8 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_name="search_knowledge",
         display_name="Search knowledge base",
         description=(
-            "Search authorized clinic documents for business-specific facts: consultation "
-            "prices, treatment costs, opening hours, address, inclusions, exclusions, "
-            "cancellation policies, or insurance. Call this tool again whenever a factual "
-            "question is not already answered by prior retrieved evidence. Never guess facts."
+            "Search clinic docs for prices, costs, opening hours, address, inclusions, "
+            "exclusions, policies, or insurance. Re-call if prior evidence lacks the fact; never guess."
         ),
         domain="dental",
         classification="read_only",
@@ -52,7 +50,7 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         json_properties={
             "query": {
                 "type": "string",
-                "description": "Concise search query for the clinic knowledge documents.",
+                "description": "Concise document search query.",
             },
         },
         required_fields=("query",),
@@ -61,11 +59,9 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_name="check_appointment_availability",
         display_name="Check appointment availability",
         description=(
-            "Check live available future appointment slots. Always call this tool for explicit "
-            "questions about current inventory (including whether a cancelled slot is available "
-            "again). All filters are optional. Only pass a service requested by the caller; never "
-            "infer a treatment from symptoms or phone numbers. Preserve existing service preferences "
-            "unless corrected. Returns exact slot_id values."
+            "Check live open future slots (always re-call for current availability, e.g. after a "
+            "cancellation). Optional filters. Pass only caller-requested service; never infer from "
+            "symptoms or phone numbers. Returns exact slot_id values."
         ),
         domain="dental",
         classification="read_only",
@@ -75,27 +71,20 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         json_properties={
             "date": {
                 "type": "string",
-                "description": (
-                    "Optional date filter such as 'YYYY-MM-DD', 'today', or 'tomorrow'. "
-                    "Always pass this when the caller specifies a day (for example, 'tomorrow' "
-                    "or a weekday); omitting it returns the earliest upcoming slots starting today."
-                ),
+                "description": "'YYYY-MM-DD', 'today', or 'tomorrow'. Always pass when caller names a day.",
             },
             "doctor": {
                 "type": "string",
-                "description": "Optional doctor name requested by the caller.",
+                "description": "Requested doctor name.",
             },
             "service": {
                 "type": "string",
-                "description": (
-                    "Optional service explicitly requested by the caller: "
-                    "General consultation, Dental cleaning, or Root canal."
-                ),
+                "description": "General consultation, Dental cleaning, or Root canal.",
             },
             "period": {
                 "type": "string",
                 "enum": ["morning", "afternoon", "evening", "any"],
-                "description": "Optional preferred time of day.",
+                "description": "Preferred time of day.",
             },
         },
         required_fields=(),
@@ -104,13 +93,9 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_name="book_appointment",
         display_name="Book appointment",
         description=(
-            "Prepare a booking proposal (does NOT commit the booking) for an exact slot_id "
-            "returned by check_appointment_availability. Call immediately once the caller has "
-            "selected ONE unambiguous verified slot and patient_name is known. If multiple offered "
-            "slots match the caller's partial request (e.g., multiple times for the same doctor), "
-            "do NOT pick the first slot—ask a brief clarification question listing the matching times. "
-            "Never construct or guess slot_id. Phone number is not needed. Do NOT ask your own "
-            "'should I book?' approval question; the backend speaks the single authoritative approval summary."
+            "Prepare (do NOT commit) a booking for one exact slot_id. Call once slot and patient_name "
+            "are clear. If multiple offered slots match, ask which time—never pick the first. No phone "
+            "needed. Do not ask 'should I book?'; backend speaks the approval summary."
         ),
         domain="dental",
         classification="confirmation_required",
@@ -121,33 +106,19 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         json_properties={
             "slot_id": {
                 "type": "string",
-                "description": (
-                    "Exact slot_id returned by check_appointment_availability for the ONE "
-                    "unambiguously selected slot. Never default to the first slot when multiple "
-                    "offered slots match the caller's description."
-                ),
+                "description": "Exact slot_id for the one chosen slot; never guess or default to first.",
             },
             "patient_name": {
                 "type": "string",
                 "description": (
-                    "Exact patient name supplied by the caller. Preserve the exact latest "
-                    "spelling and explicit corrections. Never transfer the caller's surname "
-                    "to another person or combine names from different people. If the booking "
-                    "is for someone else (e.g., friend, parent, child) and their name was not "
-                    "given, do NOT use the caller's name—ask for the patient's name first. "
-                    "Only use the caller's name when booking for themselves. A single supplied "
-                    "first name is valid when no surname was given; if a required name is "
-                    "missing or unclear, ask once to clarify."
+                    "Exact latest patient name; never inherit/combine surnames. For someone else "
+                    "without a name, ask first—never use caller's name. Single first name is valid."
                 ),
             },
             "decision": {
                 "type": "string",
                 "enum": ["propose", "approve", "decline"],
-                "description": (
-                    "Defaults to 'propose'. Pass 'approve' only when the caller clearly approves "
-                    "an existing delivery-verified pending booking in their latest utterance, or "
-                    "'decline' when they clearly refuse it. Backend independently verifies consent."
-                ),
+                "description": "Default 'propose'; 'approve'/'decline' only on clear reply to verified pending booking.",
             },
         },
         required_fields=("slot_id", "patient_name"),
@@ -156,10 +127,8 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tool_name="cancel_appointment",
         display_name="Cancel appointment",
         description=(
-            "Prepare a cancellation proposal (does NOT commit the cancellation) for a verified "
-            "booking_reference created in this session. Call immediately once cancellation intent "
-            "and target appointment are clear. Do NOT ask your own confirmation question; the "
-            "backend speaks the single authoritative approval summary."
+            "Prepare (do NOT commit) a cancellation for a session booking_reference. Call once target "
+            "is clear. Do not ask your own confirmation; backend speaks the approval summary."
         ),
         domain="dental",
         classification="confirmation_required",
@@ -170,20 +139,16 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         json_properties={
             "booking_reference": {
                 "type": "string",
-                "description": "Verified booking reference created in this session.",
+                "description": "Verified session booking_reference.",
             },
             "reason": {
                 "type": "string",
-                "description": "Optional brief reason for cancellation.",
+                "description": "Optional reason.",
             },
             "decision": {
                 "type": "string",
                 "enum": ["propose", "approve", "decline"],
-                "description": (
-                    "Defaults to 'propose'. Pass 'approve' only when the caller clearly approves "
-                    "an existing delivery-verified pending cancellation in their latest utterance, or "
-                    "'decline' when they clearly refuse it. Backend independently verifies consent."
-                ),
+                "description": "Default 'propose'; 'approve'/'decline' only on clear reply to verified pending cancel.",
             },
         },
         required_fields=("booking_reference",),
