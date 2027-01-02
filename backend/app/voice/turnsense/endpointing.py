@@ -165,6 +165,10 @@ _COMPLETE_QUESTION_STARTERS = (
 _NUMBER_CONTINUATION_RE = re.compile(r"(?:\bphone number is|\bnumber is|\bcall me at|\baddress is)\s+[\d\s\-()+]*$", re.I)
 _SPELLED_SEQ_RE = re.compile(r"^(?:[a-z]\s+){1,12}[a-z]$")
 _SPELLED_PROMPT_RE = re.compile(r"\b(?:spelled|spell(?:ing)?(?:\s+it)?)\s+(?:[a-z]\s*)+$")
+_STANDALONE_TIME_RE = re.compile(
+    r"^(?:at\s+)?\d{1,2}(?::\d{2}(?:\s*(?:a\.?m\.?|p\.?m\.?))?|\s*(?:a\.?m\.?|p\.?m\.?))\.?$",
+    re.I,
+)
 
 
 def _normalize(text: str) -> str:
@@ -228,6 +232,12 @@ def classify_endpoint(
             return "short_answer", "answer_to_question"
         return "complete_statement", "short_polite_or_confirm"
 
+    # Standalone time selections (e.g. "2:00 p.m.", "9 AM", "at 10:30").
+    if _STANDALONE_TIME_RE.match(stripped):
+        if assistant_asked_question:
+            return "short_answer", "standalone_time_selection"
+        return "complete_statement", "standalone_time_selection"
+
     if last_word in _INCOMPLETE_TRAILING_WORDS:
         return "incomplete_phrase", "trailing_incomplete_word"
 
@@ -269,4 +279,6 @@ def compute_adaptive_endpoint_timeout(
         remaining_cap = max(0.0, max_inactivity_wait - max(0.0, elapsed_hold))
         desired = base_timeout + incomplete_extra_timeout
         return min(desired, max(base_timeout, remaining_cap)), category
+    if after_vad_stop:
+        return min(base_timeout, 0.35), category
     return base_timeout, category

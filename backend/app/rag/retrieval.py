@@ -181,7 +181,7 @@ def _extract_subject_label(chunk: RetrievedChunk) -> str | None:
     if m:
         label = _normalize(m.group(1)).strip()
         return label or None
-    if chunk.chunk_type == "table" and "|" in (chunk.content or ""):
+    if chunk.chunk_type in ("table", "table_row") and "|" in (chunk.content or ""):
         first_col = _normalize((chunk.content or "").split("|", 1)[0]).strip()
         if first_col and len(first_col.split()) <= 5 and not _CURRENCY_OR_PRICE_RE.search(first_col):
             return first_col
@@ -194,6 +194,22 @@ def _price_numbers(text: str) -> set[str]:
     if matches:
         return extract_numbers(matches)
     return set()
+
+
+def _is_table_sibling(a: RetrievedChunk, b: RetrievedChunk) -> bool:
+    """Return True when two chunks are table/table_row siblings from the same table."""
+    if a.chunk_type not in ("table", "table_row") or b.chunk_type not in ("table", "table_row"):
+        return False
+    if a.document_id != b.document_id:
+        return False
+    if a.section_title and b.section_title:
+        return a.section_title == b.section_title
+    return (
+        not a.section_title
+        and not b.section_title
+        and a.page_start is not None
+        and a.page_start == b.page_start
+    )
 
 
 def _is_topic_relevant(
@@ -212,14 +228,8 @@ def _is_topic_relevant(
     # anchor to the top fused chunk's substantive topic terms.
     if is_followup and anchor_topics and _terms_match(anchor_topics, cand_topics):
         return True
-    # Same-document, same-section table row continuation.
-    if (
-        candidate.document_id == anchor.document_id
-        and candidate.section_title
-        and anchor.section_title
-        and candidate.section_title == anchor.section_title
-        and candidate.chunk_type == "table"
-    ):
+    # Same-document, same-section (or same-page untitled) table row continuation.
+    if _is_table_sibling(candidate, anchor):
         return True
     # Same-document section match only when the section itself matches a query topic.
     if (
@@ -244,7 +254,7 @@ def _is_material_qualifier(
     text_blob = candidate.content
     if _ADAPTIVE_EXCLUSION_RE.search(text_blob):
         tags.append("evidence_exclusion")
-    if candidate.chunk_type == "table":
+    if candidate.chunk_type in ("table", "table_row"):
         tags.append("table_row")
     if is_hours_query and _OPENING_HOURS_EXCEPTION_RE.search(text_blob):
         tags.append("opening_hour_exception")
@@ -443,7 +453,8 @@ def select_adaptive_context(
         selected_indices = list(range(desired_k))
         reason = "expanded_signals"
     else:
-        # Simple single-fact query: shrink when rank 1 strongly dominates.
+        # Never prune below a safe recall floor of min(3, effective_max) when candidates exist.
+        min_k = min(3, effective_max)
         top_terms = set(_normalize(anchor.content + " " + (anchor.section_title or "")).split())
         matched_terms = sum(
             1
@@ -459,15 +470,78 @@ def select_adaptive_context(
             and chunks[1].semantic_distance - (anchor.semantic_distance or 0.0) >= 0.14
         )
         if strong_top and coverage >= 0.75 and (len(chunks) == 1 or weak_second):
-            desired_k = 1
-            reason = "dominant_single_chunk"
+            desired_k = max(min_k, 1)
+            reason = "dominant_single_chunk" if desired_k == 1 else "recall_floor"
         elif strong_top and coverage >= 0.60:
-            desired_k = min(2, effective_target)
-            reason = "sufficient_compact"
+            desired_k = max(min_k, min(2, effective_target))
+            reason = "sufficient_compact" if desired_k <= 2 else "recall_floor"
         else:
-            desired_k = effective_target
+            desired_k = max(min_k, effective_target)
             reason = "default_target"
         selected_indices = list(range(desired_k))
+
+    min_k = min(3, effective_max)
+    if len(selected_indices) < min_k:
+        for idx in range(len(chunks)):
+            if idx not in selected_indices:
+                selected_indices.append(idx)
+                if len(selected_indices) >= min_k:
+                    break
+        selected_indices.sort()
+
+    # Keep sibling table_row chunks from any selected table (including untitled same-page tables)
+    # up to effective_max so multi-row facts like Mon-Fri/Sat/Sun hours are not truncated.
+    if len(selected_indices) < effective_max:
+        selected_tables = [
+            chunks[i] for i in selected_indices if chunks[i].chunk_type in ("table", "table_row")
+        ]
+        if selected_tables:
+            added_sibling = False
+            for idx, cand in enumerate(chunks):
+                if len(selected_indices) >= effective_max:
+                    break
+                if idx in selected_indices:
+                    continue
+                if any(_is_table_sibling(cand, t) for t in selected_tables):
+                    selected_indices.append(idx)
+                    added_sibling = True
+                    if "table_row" not in signals:
+                        signals.append("table_row")
+            if added_sibling:
+                selected_indices.sort()
+
+    # Expand up to effective_max for short/generic queries or when rank #4/#5 closely trails #3.
+    if len(selected_indices) < effective_max and reason in (
+        "default_target",
+        "recall_floor",
+        "sufficient_compact",
+        "dominant_single_chunk",
+    ):
+        is_short_generic = len(content_terms) <= 2
+        cutoff_score = chunks[min(effective_target, len(chunks)) - 1].rrf_score
+        if is_short_generic:
+            for idx in range(len(chunks)):
+                if len(selected_indices) >= effective_max:
+                    break
+                if idx not in selected_indices:
+                    selected_indices.append(idx)
+            signals.append("short_query")
+            reason = "expanded_short_query"
+            selected_indices.sort()
+        elif cutoff_score > 0:
+            added_close = False
+            for idx in range(effective_target, len(chunks)):
+                if len(selected_indices) >= effective_max:
+                    break
+                if idx in selected_indices:
+                    continue
+                if chunks[idx].rrf_score >= cutoff_score * 0.90:
+                    selected_indices.append(idx)
+                    added_close = True
+            if added_close:
+                signals.append("close_fused_score")
+                reason = "expanded_close_scores"
+                selected_indices.sort()
 
     # Re-label S1..Sn deterministically while preserving all provenance fields.
     relabeled = [
@@ -647,17 +721,19 @@ def rrf_fuse(
     k: int = 60,
     final_k: int = 5,
     dedup_similarity: float = 0.90,
+    semantic_weight: float = 1.0,
+    fts_weight: float = 0.6,
 ) -> list[RetrievedChunk]:
     """Combine semantic and full-text candidates using 1-based Reciprocal Rank Fusion."""
     scores: dict[str, float] = {}
     by_id: dict[str, RetrievedChunk] = {}
 
     for rank, chunk in enumerate(semantic_rows, start=1):
-        scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + (1.0 / (k + rank))
+        scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + (semantic_weight / (k + rank))
         by_id[chunk.chunk_id] = chunk
 
     for rank, chunk in enumerate(fts_rows, start=1):
-        scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + (1.0 / (k + rank))
+        scores[chunk.chunk_id] = scores.get(chunk.chunk_id, 0.0) + (fts_weight / (k + rank))
         if chunk.chunk_id in by_id:
             existing = by_id[chunk.chunk_id]
             by_id[chunk.chunk_id] = RetrievedChunk(
@@ -753,10 +829,14 @@ def assess_evidence(
     query_words = {
         w for w in _normalize(query).split() if len(w) >= 3 and w not in _STOP_WORDS
     }
+    overlap_words = set(query_words)
+    if has_lexical:
+        for w in query_words:
+            overlap_words.update(_FTS_SYNONYMS.get(w, ()))
     any_overlap = any(
-        bool(query_words & set(_normalize(c.content + " " + (c.section_title or "")).split()))
+        bool(overlap_words & set(_normalize(c.content + " " + (c.section_title or "")).split()))
         for c in chunks[:3]
-    ) if query_words else False
+    ) if overlap_words else False
 
     if not semantic_available:
         # Lexical-only fallback requires stronger evidence.
@@ -811,7 +891,7 @@ def format_knowledge_context(result: RetrievalResult, *, max_chars: int = 3200) 
             + f"\n{chunk.content.strip()}\n"
         )
         if used + len(block) > max_chars and len(parts) > 1:
-            break
+            continue
         parts.append(block)
         used += len(block)
 
@@ -914,6 +994,13 @@ async def search_semantic_sql(
     ]
 
 
+_FTS_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "located": ("address", "location", "directions", "floor"),
+    "location": ("address", "directions", "floor", "located"),
+    "where": ("address", "directions", "floor", "located"),
+}
+
+
 def _build_fts_or_query(query: str) -> tuple[str, str] | None:
     cleaned = query.strip()
     if not cleaned:
@@ -925,7 +1012,14 @@ def _build_fts_or_query(query: str) -> tuple[str, str] | None:
         tokens = [t for t in _normalize(cleaned).split() if len(t) >= 2][:12]
     if not tokens:
         return None
-    return cleaned, " | ".join(tokens)
+    expanded: list[str] = []
+    seen: set[str] = set()
+    for t in tokens:
+        for cand in (t, *_FTS_SYNONYMS.get(t, ())):
+            if cand not in seen:
+                seen.add(cand)
+                expanded.append(cand)
+    return cleaned, " | ".join(expanded[:16])
 
 
 async def search_hybrid_sql(

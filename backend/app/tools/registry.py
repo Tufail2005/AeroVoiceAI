@@ -111,8 +111,9 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             "patient_name": {
                 "type": "string",
                 "description": (
-                    "Exact latest patient name; never inherit/combine surnames. For someone else "
-                    "without a name, ask first—never use caller's name. Single first name is valid."
+                    "Real person's name only — never a relationship word like 'friend' or 'mother'. "
+                    "Never inherit/combine surnames. For someone else without a name, ask first—never "
+                    "use caller's name. Single first name is valid."
                 ),
             },
             "decision": {

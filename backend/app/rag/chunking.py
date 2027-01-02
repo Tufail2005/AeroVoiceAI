@@ -11,6 +11,9 @@ from typing import Any
 from app.rag.extraction import ExtractedBlock, ExtractedDocument
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9₹$€£])")
+_QNA_HEADING_RE = re.compile(r"^[A-Z][A-Za-z0-9 '&/\-:,()]{2,88}\?$")
+_TITLE_HEADING_RE = re.compile(r"^[A-Z][A-Za-z'&/\-()]+(?: [A-Za-z'&/\-()]+){0,7}:?$")
+_CURRENCY_TOKEN_RE = re.compile(r"(?:[₹$€£]|\b(?:INR|USD|EUR|GBP|Rs\.?)\b)", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,12 +114,73 @@ def _format_table_row_text(
     return "\n".join(lines)
 
 
+def _is_subheading_line(line: str) -> bool:
+    """Return True for standalone Q&A or short title heading lines."""
+    stripped = line.strip()
+    if not stripped or len(stripped) > 90:
+        return False
+    if stripped.startswith("#") and stripped.lstrip("#").strip():
+        return True
+    if '"' in stripped or _CURRENCY_TOKEN_RE.search(stripped):
+        return False
+    if stripped.endswith("?"):
+        return (
+            bool(_QNA_HEADING_RE.match(stripped))
+            and len(stripped.split()) <= 14
+            and ". " not in stripped
+            and "? " not in stripped
+        )
+    if len(stripped) > 64:
+        return False
+    return bool(_TITLE_HEADING_RE.match(stripped))
+
+
+def _split_prose_sections(text: str) -> list[tuple[str | None, str]]:
+    """Split a prose block on standalone Q&A/title subheading lines.
+
+    Each returned tuple is ``(subheading, section_text)``. When a subheading is
+    present it is kept as the first line of ``section_text`` so both dense and
+    full-text retrieval see the heading alongside its answer.
+    """
+    raw_lines = [line.strip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    lines = [line for line in raw_lines if line]
+    if not lines:
+        return []
+
+    sections: list[tuple[str | None, str]] = []
+    current_heading: str | None = None
+    body_lines: list[str] = []
+
+    def _emit() -> None:
+        nonlocal current_heading, body_lines
+        if body_lines:
+            body = " ".join(body_lines).strip()
+            combined = f"{current_heading}\n{body}" if current_heading else body
+            sections.append((current_heading, combined))
+        elif current_heading:
+            sections.append((current_heading, current_heading))
+        current_heading = None
+        body_lines = []
+
+    for line in lines:
+        if _is_subheading_line(line):
+            _emit()
+            current_heading = line.lstrip("#").strip().rstrip(":") if line.startswith("#") else line.rstrip(":")
+            if line.endswith("?") and not current_heading.endswith("?"):
+                current_heading = line
+            continue
+        body_lines.append(line)
+
+    _emit()
+    return sections
+
+
 def chunk_document(
     doc: ExtractedDocument,
     *,
-    target_tokens: int = 420,
-    overlap_tokens: int = 50,
-    max_tokens: int = 650,
+    target_tokens: int = 140,
+    overlap_tokens: int = 20,
+    max_tokens: int = 190,
 ) -> list[ChunkDraft]:
     """Chunk an extracted document deterministically while preserving structure."""
     chunks: list[ChunkDraft] = []
@@ -184,31 +248,46 @@ def chunk_document(
             _emit_faq_chunks(doc, block, chunks, max_tokens=max_tokens)
             continue
 
-        # Regular paragraph block.
-        if block.section_title != buffer_section and buffer_texts:
-            _flush_buffer(reset_overlap=True)
-            buffer_section = block.section_title
-        elif buffer_section is None:
-            buffer_section = block.section_title
+        # Regular paragraph block — split on standalone Q&A/title subheadings first
+        # so distinct topics never merge into a single diluted vector.
+        sections = _split_prose_sections(block.text.strip())
+        if not sections:
+            continue
 
-        for piece in _split_oversized_text(block.text.strip(), max_tokens):
-            if not piece:
-                continue
-            piece_tokens = estimate_tokens(piece)
-            current_tokens = estimate_tokens("\n\n".join(buffer_texts)) if buffer_texts else 0
-            if buffer_texts and current_tokens + piece_tokens > target_tokens:
-                overlap = _flush_buffer(reset_overlap=False)
-                if overlap:
-                    buffer_texts.append(overlap)
+        for subheading, section_text in sections:
+            effective_section = subheading or block.section_title
+            if subheading is not None:
+                if buffer_texts:
+                    _flush_buffer(reset_overlap=True)
+                buffer_section = effective_section
+            elif block.section_title != buffer_section and buffer_texts:
+                _flush_buffer(reset_overlap=True)
+                buffer_section = effective_section
+            elif buffer_section is None:
+                buffer_section = effective_section
+
+            for piece in _split_oversized_text(section_text, max_tokens):
+                if not piece:
+                    continue
+                piece_tokens = estimate_tokens(piece)
+                current_tokens = estimate_tokens("\n\n".join(buffer_texts)) if buffer_texts else 0
+                if buffer_texts and current_tokens + piece_tokens > target_tokens:
+                    overlap = _flush_buffer(reset_overlap=False)
+                    if overlap:
+                        buffer_texts.append(overlap)
+                        buffer_page_start = block.page_number
+                        buffer_page_end = block.page_number
+                if buffer_page_start is None:
                     buffer_page_start = block.page_number
-                    buffer_page_end = block.page_number
-            if buffer_page_start is None:
-                buffer_page_start = block.page_number
-            buffer_page_end = max(buffer_page_end or block.page_number, block.page_number)
-            buffer_texts.append(piece)
-            buffer_methods.add(block.extraction_method)
-            buffer_num_statuses.add(block.numerical_status)
-            buffer_warnings.extend(block.warnings)
+                buffer_page_end = max(buffer_page_end or block.page_number, block.page_number)
+                buffer_texts.append(piece)
+                buffer_methods.add(block.extraction_method)
+                buffer_num_statuses.add(block.numerical_status)
+                buffer_warnings.extend(block.warnings)
+
+            if subheading is not None:
+                _flush_buffer(reset_overlap=True)
+                buffer_section = effective_section
 
     _flush_buffer(reset_overlap=True)
     return chunks

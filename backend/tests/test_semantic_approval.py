@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from types import SimpleNamespace
 
@@ -91,7 +92,7 @@ async def test_natural_approval_executes_with_backend_verification(utterance: st
         source_user_turn_id="7",
     )
     assert res["status"] == "booked"
-    assert res["booking_reference"].startswith("AV-")
+    assert re.fullmatch(r"\d{4}", res["booking_reference"])
     assert len(mem.session_bookings) == 1
 
 

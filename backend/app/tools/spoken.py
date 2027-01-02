@@ -290,6 +290,7 @@ def render_spoken_tool_result(
             "consent_unverified",
             "booking_declined",
             "awaiting_confirmation",
+            "invalid_patient_name",
         ):
             return str(result.get("message") or "").strip() or None
 

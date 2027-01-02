@@ -477,3 +477,115 @@ def test_build_embedding_client_selects_cloudflare_by_default() -> None:
     )
     embedder_fallback = build_embedding_client(cfg_no_cf)
     assert isinstance(embedder_fallback, GeminiEmbeddingClient)
+
+
+def test_adaptive_context_recall_floor_and_table_row_preservation() -> None:
+    from app.rag.retrieval import rrf_fuse, select_adaptive_context
+
+    doc_id = str(uuid.uuid4())
+    # Strong single-chunk semantic distance + high query-term coverage must still keep >= 3 chunks.
+    chunks = [
+        RetrievedChunk(
+            chunk_id="mon-fri",
+            document_id=doc_id,
+            document_title="SmileCare",
+            content="Day: Monday to Friday Reception hours (IST): 9 AM to 7 PM",
+            page_start=1,
+            page_end=1,
+            section_title=None,
+            chunk_type="table_row",
+            semantic_distance=0.22,
+            fts_rank=0.40,
+        ),
+        RetrievedChunk(
+            chunk_id="sat",
+            document_id=doc_id,
+            document_title="SmileCare",
+            content="Day: Saturday Reception hours (IST): 9 AM to 3 PM",
+            page_start=1,
+            page_end=1,
+            section_title=None,
+            chunk_type="table_row",
+            semantic_distance=0.40,
+            fts_rank=0.35,
+        ),
+        RetrievedChunk(
+            chunk_id="sun",
+            document_id=doc_id,
+            document_title="SmileCare",
+            content="Day: Sunday Reception hours (IST): Closed",
+            page_start=1,
+            page_end=1,
+            section_title=None,
+            chunk_type="table_row",
+            semantic_distance=0.42,
+            fts_rank=0.30,
+        ),
+        RetrievedChunk(
+            chunk_id="addr",
+            document_id=doc_id,
+            document_title="SmileCare",
+            content="SmileCare Dental Clinic is at Maple Court, 24 Lakeview Lane, Indiranagar, Bengaluru.",
+            page_start=1,
+            page_end=1,
+            section_title=None,
+            chunk_type="text",
+            semantic_distance=0.45,
+            fts_rank=0.25,
+        ),
+    ]
+    sel, meta = select_adaptive_context(chunks, query="What are the opening hours?", target_k=3, max_k=5)
+    assert len(sel) >= 3
+    selected_ids = {c.chunk_id for c in sel}
+    assert {"mon-fri", "sat", "sun"} <= selected_ids
+    assert meta["adaptive_k"] == len(sel)
+
+    # Verify table_row chunk (Monday to Friday) is never dropped when Sunday/Saturday match exception regex.
+    reordered = [chunks[2], chunks[0], chunks[1], chunks[3]]
+    sel2, _ = select_adaptive_context(reordered, query="What is the opening hour?", target_k=3, max_k=5)
+    assert "mon-fri" in {c.chunk_id for c in sel2}
+    assert "sat" in {c.chunk_id for c in sel2}
+
+    # Verify RRF semantic weighting prevents a noisy FTS #1 chunk (sem #6) from beating sem #3.
+    sem_order = [
+        RetrievedChunk(chunk_id=f"c{i}", document_id=doc_id, document_title="D", content=f"fact {i}", page_start=1, page_end=1, section_title=None, chunk_type="table_row", semantic_distance=0.30 + i * 0.01)
+        for i in range(6)
+    ]
+    # c5 is rank 6 semantically, rank 1 lexically; c2 is rank 3 semantically, rank 5 lexically.
+    fts_order = [sem_order[5], sem_order[4], sem_order[3], sem_order[0], sem_order[2], sem_order[1]]
+    fused = rrf_fuse(sem_order, fts_order, k=60, final_k=5)
+    fused_ids = [c.chunk_id for c in fused]
+    assert "c2" in fused_ids
+    assert "c5" not in fused_ids
+
+
+def test_adaptive_context_keeps_untitled_table_siblings_and_expands_short_or_close_queries() -> None:
+    from app.rag.retrieval import select_adaptive_context
+
+    doc_id = str(uuid.uuid4())
+    # Case 1: Short/generic query ("clinic location") expands past target_k=3 to keep close #4/#5.
+    loc_chunks = [
+        RetrievedChunk(chunk_id="p3", document_id=doc_id, document_title="SmileCare", content="Booking policy", page_start=3, page_end=3, section_title=None, chunk_type="text", semantic_distance=0.39, fts_rank=1.4, rrf_score=0.0259),
+        RetrievedChunk(chunk_id="p1-b", document_id=doc_id, document_title="SmileCare", content="Correction rules", page_start=1, page_end=1, section_title=None, chunk_type="text", semantic_distance=0.38, fts_rank=0.8, rrf_score=0.0255),
+        RetrievedChunk(chunk_id="sun", document_id=doc_id, document_title="SmileCare", content="Sunday: Closed", page_start=1, page_end=1, section_title=None, chunk_type="table_row", semantic_distance=0.38, fts_rank=0.3, rrf_score=0.0255),
+        RetrievedChunk(chunk_id="addr", document_id=doc_id, document_title="SmileCare", content="Maple Court, 24 Lakeview Lane, Indiranagar, Bengaluru.", page_start=1, page_end=1, section_title=None, chunk_type="text", semantic_distance=0.35, fts_rank=0.6, rrf_score=0.0250),
+        RetrievedChunk(chunk_id="sat", document_id=doc_id, document_title="SmileCare", content="Saturday: 9 AM to 3 PM", page_start=1, page_end=1, section_title=None, chunk_type="table_row", semantic_distance=0.40, fts_rank=0.3, rrf_score=0.0237),
+    ]
+    sel_loc, meta_loc = select_adaptive_context(loc_chunks, query="clinic location", target_k=3, max_k=5)
+    assert "addr" in {c.chunk_id for c in sel_loc}
+    assert len(sel_loc) == 5
+    assert "short_query" in meta_loc["signals"]
+
+    # Case 2: Longer query with close fused score at #4 keeps #4 (and untitled same-page table_row sibling).
+    long_chunks = [
+        RetrievedChunk(chunk_id="intro", document_id=doc_id, document_title="SmileCare", content="Clinic info for new patients", page_start=1, page_end=1, section_title=None, chunk_type="text", semantic_distance=0.40, fts_rank=0.5, rrf_score=0.0255),
+        RetrievedChunk(chunk_id="mon-fri", document_id=doc_id, document_title="SmileCare", content="Monday to Friday: 9 AM to 7 PM", page_start=1, page_end=1, section_title=None, chunk_type="table_row", semantic_distance=0.41, fts_rank=0.4, rrf_score=0.0252),
+        RetrievedChunk(chunk_id="other", document_id=doc_id, document_title="SmileCare", content="General patient note", page_start=3, page_end=3, section_title=None, chunk_type="text", semantic_distance=0.42, fts_rank=0.4, rrf_score=0.0250),
+        RetrievedChunk(chunk_id="sat", document_id=doc_id, document_title="SmileCare", content="Saturday: 9 AM to 3 PM", page_start=1, page_end=1, section_title=None, chunk_type="table_row", semantic_distance=0.43, fts_rank=0.3, rrf_score=0.0246),
+        RetrievedChunk(chunk_id="sun", document_id=doc_id, document_title="SmileCare", content="Sunday: Closed", page_start=1, page_end=1, section_title=None, chunk_type="table_row", semantic_distance=0.44, fts_rank=0.2, rrf_score=0.0200),
+    ]
+    sel_long, _ = select_adaptive_context(
+        long_chunks, query="tell me everything about patient clinic visits", target_k=3, max_k=5
+    )
+    assert {"mon-fri", "sat", "sun"} <= {c.chunk_id for c in sel_long}
+

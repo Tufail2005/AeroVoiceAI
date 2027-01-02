@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Any
@@ -94,10 +93,6 @@ def _slot_matches_period(start_time: time, period: str | None) -> bool:
     return True
 
 
-def _make_booking_reference() -> str:
-    return f"AV-{uuid.uuid4().hex[:6].upper()}"
-
-
 @dataclass(slots=True)
 class SimulatedSlot:
     slot_id: str
@@ -165,6 +160,12 @@ class AppointmentSimulator:
     def __init__(self) -> None:
         self._inventories: dict[tuple[str, str], _TenantInventory] = {}
         self._lock = asyncio.Lock()
+        self._next_ref_number = 1001
+
+    def _next_booking_reference(self) -> str:
+        ref = str(self._next_ref_number)
+        self._next_ref_number += 1
+        return ref
 
     def _get_inventory(self, organization_id: str, agent_id: str) -> _TenantInventory:
         key = (str(organization_id), str(agent_id))
@@ -323,9 +324,9 @@ class AppointmentSimulator:
             if slot.occupied:
                 return None, "slot_conflict"
 
-            ref = booking_reference or _make_booking_reference()
+            ref = booking_reference or self._next_booking_reference()
             while ref in inv.bookings:
-                ref = _make_booking_reference()
+                ref = self._next_booking_reference()
 
             slot.occupied = True
             slot.booking_reference = ref
@@ -382,6 +383,7 @@ class AppointmentSimulator:
 
     def reset_for_tests(self) -> None:
         self._inventories.clear()
+        self._next_ref_number = 1001
 
 
 _SIMULATOR_SINGLETON = AppointmentSimulator()

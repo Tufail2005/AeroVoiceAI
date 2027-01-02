@@ -45,6 +45,21 @@ logger = logging.getLogger(__name__)
 
 EventEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
+_INVALID_PATIENT_NAMES = frozenset({
+    "friend", "mother", "mom", "father", "dad", "parent",
+    "brother", "sister", "son", "daughter", "child", "kid",
+    "wife", "husband", "spouse", "partner", "patient", "caller",
+    "user", "guest", "someone", "somebody", "me", "myself",
+    "self", "unknown", "none", "n/a", "na", "tbd",
+})
+_LEADING_DETERMINER_RE = re.compile(r"^(?:my|the|a|an|his|her|their|our)\s+", re.IGNORECASE)
+
+
+def _is_placeholder_patient_name(name: str) -> bool:
+    norm = re.sub(r"\s+", " ", name.strip().lower()).strip(".,!?;:\"'")
+    norm = _LEADING_DETERMINER_RE.sub("", norm)
+    return norm in _INVALID_PATIENT_NAMES
+
 
 def _safe_json(value: Any, *, max_len: int = 800) -> str:
     try:
@@ -943,6 +958,12 @@ class ToolExecutor:
                 "message": "Please provide the patient's name before booking.",
                 "summary": "Missing patient name",
             }
+        if _is_placeholder_patient_name(patient_name):
+            return {
+                "status": "invalid_patient_name",
+                "message": "What is the patient's name?",
+                "summary": "Placeholder patient name rejected",
+            }
         # Provider names must never become patient names.
         norm_patient = normalize_name_for_match(patient_name)
         known_doctors = {
@@ -1160,14 +1181,24 @@ class ToolExecutor:
         if not norm_ref:
             return active[0] if len(active) == 1 else None
 
-        # Normalized alphanumeric prefix match handles STT truncation like "AVA58" -> "AV-A58430".
-        prefix_matches = [
+        # Exact match after stripping spaces/punctuation (e.g. "10 01" or "1001." -> "1001").
+        norm_matches = [
             rec
             for rec in active
-            if re.sub(r"[^A-Z0-9]", "", rec.booking_reference.upper()).startswith(norm_ref)
+            if re.sub(r"[^A-Z0-9]", "", rec.booking_reference.upper()) == norm_ref
         ]
-        if len(prefix_matches) == 1:
-            return prefix_matches[0]
+        if len(norm_matches) == 1:
+            return norm_matches[0]
+
+        # Normalized alphanumeric prefix match handles legacy STT truncation like "AVA58" -> "AV-A58430".
+        if not norm_ref.isdigit():
+            prefix_matches = [
+                rec
+                for rec in active
+                if re.sub(r"[^A-Z0-9]", "", rec.booking_reference.upper()).startswith(norm_ref)
+            ]
+            if len(prefix_matches) == 1:
+                return prefix_matches[0]
         return None
 
     async def _handle_initiate_cancellation(

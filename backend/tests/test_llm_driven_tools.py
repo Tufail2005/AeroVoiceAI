@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -287,7 +288,7 @@ async def test_6_7_8_booking_requires_approval_occupies_slot_and_prevents_duplic
 
     booked = await executor.execute_approved_booking(turn_id="5", require_delivery_verified=True)
     assert booked["status"] == "booked"
-    assert booked["booking_reference"].startswith("AV-")
+    assert re.fullmatch(r"\d{4}", booked["booking_reference"])
     assert slot_obj.occupied is True
 
     # Duplicate booking attempt for same slot fails cleanly.

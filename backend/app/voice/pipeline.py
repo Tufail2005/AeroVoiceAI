@@ -97,12 +97,13 @@ from app.voice.turnsense import (
 )
 
 PLATFORM_VOICE_INSTRUCTIONS = """Spoken English receptionist rules:
-- Answer first in natural spoken English with contractions; 8–20 words (max 30), ≤2 short sentences; details only if asked.
-- One question max; no forced follow-up, filler ("How can I help?"), unsolicited info/prices, or Markdown/bullets/emojis/internal reasoning.
-- Reuse details given this call; don't re-ask. Keep caller, patient, and doctor distinct. Assemble spelled-out names/corrections immediately.
-- Never diagnose, prescribe, treat symptoms as service requests, or change the requested service without consent.
-- Waiting acks: 5–8 words, no patient/service/date. Distinguish upcoming vs. past appointments.
-- Never fabricate prices, hours, availability, facts, or unperformed actions/tool access. Prioritize the latest user request."""
+- Keep every reply under 20 words (1–2 short sentences), natural spoken English with contractions.
+- Answer only what's asked; no unrequested details or repeated booking offers. Cover multi-part questions concisely.
+- One question max; no filler, Markdown, bullets, emojis, or reasoning.
+- Reuse call details; keep caller, patient, and doctor distinct. Assemble spelled names immediately.
+- Never diagnose, prescribe, or change requested service without consent.
+- Waiting acks: 5–8 words, no patient/service/date. Distinguish upcoming vs. past bookings.
+- Never fabricate prices, hours, slots, facts, or unperformed actions. Prioritize latest request."""
 
 
 def count_spoken_words(text: str) -> int:
@@ -1146,6 +1147,10 @@ class _InboundEventProcessor(FrameProcessor):
         # downstream; observe them directly so TurnSense does not wait on wait_for_transcript.
         if isinstance(frame, VADUserStoppedSpeakingFrame):
             self._session_metrics.mark_vad_speech_stopped_raw()
+            vad_stopped_fn = getattr(self._stt_service, "notify_vad_stopped", None)
+            if callable(vad_stopped_fn):
+                cur_turn = getattr(self._session_metrics, "current_turn", None)
+                vad_stopped_fn(turn_id=cur_turn.turn_id if cur_turn is not None else None)
             if self._stt_service is not None and (
                 hasattr(self._stt_service, "audio_queue_size")
                 or hasattr(self._stt_service, "dropped_audio_frames")
@@ -1168,6 +1173,9 @@ class _InboundEventProcessor(FrameProcessor):
             reset_fn = getattr(self._stt_service, "reset_utterance_dedup", None)
             if callable(reset_fn):
                 reset_fn()
+            vad_started_fn = getattr(self._stt_service, "notify_vad_started", None)
+            if callable(vad_started_fn):
+                vad_started_fn()
             if self._enable_turnsense:
                 cand = self._turnsense.active_candidate
                 if cand is not None and not cand.is_terminal:

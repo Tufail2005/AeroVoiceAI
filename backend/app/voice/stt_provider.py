@@ -57,6 +57,8 @@ GEMINI_LIVE_WS_URL = (
 MAX_OUTBOUND_AUDIO_QUEUE = 50
 # Deduplicate identical final transcripts arriving within this window.
 FINAL_DEDUP_WINDOW_SECONDS = 1.5
+# Post-VAD grace window before nudging Gemini Live STT with audioStreamEnd.
+DEFAULT_POST_VAD_FLUSH_DELAY_MS = 650
 # Minimum gap between provider status events for the same state.
 DEFAULT_FALLBACK_REPEAT_PROMPT = (
     "Sorry, I switched speech recognition briefly. Could you repeat what you just said?"
@@ -262,6 +264,8 @@ class GeminiLiveSTTService(STTService):
         on_fatal_error: Callable[[str, BaseException | None], Any] | None = None,
         on_connect: Callable[[], Any] | None = None,
         ws_connect: Callable[..., Any] | None = None,
+        post_vad_flush_delay_ms: int = DEFAULT_POST_VAD_FLUSH_DELAY_MS,
+        session_metrics: Any = None,
         ttfs_p99_latency: float | None = None,
         **kwargs: Any,
     ) -> None:
@@ -292,6 +296,8 @@ class GeminiLiveSTTService(STTService):
         self._on_fatal_error = on_fatal_error
         self._on_connect = on_connect
         self._ws_connect = ws_connect or websockets.connect
+        self._post_vad_flush_delay_ms = max(0, int(post_vad_flush_delay_ms))
+        self._session_metrics = session_metrics
 
         self._ws: Any = None
         self._audio_queue: asyncio.Queue[tuple[float, bytes]] = asyncio.Queue(
@@ -299,6 +305,9 @@ class GeminiLiveSTTService(STTService):
         )
         self._send_task: asyncio.Task[None] | None = None
         self._recv_task: asyncio.Task[None] | None = None
+        self._post_vad_flush_task: asyncio.Task[None] | None = None
+        self._post_vad_flush_sent_for_utterance = False
+        self._post_vad_flush_count = 0
         self._closed = False
         self._connected = False
         self._had_error = False
@@ -360,8 +369,87 @@ class GeminiLiveSTTService(STTService):
             "stt_final_segment_count": self._final_segment_count,
             "stt_duplicate_final_count": self._duplicate_final_count,
             "stt_empty_event_count": self._empty_event_count,
+            "stt_post_vad_flush_count": self._post_vad_flush_count,
             "stt_provider_disconnect_reason": self._disconnect_reason,
         }
+
+    def _cancel_post_vad_flush(self) -> None:
+        task = self._post_vad_flush_task
+        self._post_vad_flush_task = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def notify_vad_started(self) -> None:
+        """Cancel any pending post-VAD finalization nudge when user speech resumes."""
+        self._cancel_post_vad_flush()
+        self._post_vad_flush_sent_for_utterance = False
+
+    def notify_vad_stopped(self, *, turn_id: int | None = None) -> None:
+        """Schedule a single debounced audioStreamEnd nudge after VAD speech stop."""
+        if (
+            self._closed
+            or not self._connected
+            or self._ws is None
+            or self._post_vad_flush_sent_for_utterance
+            or self._post_vad_flush_delay_ms <= 0
+        ):
+            return
+        self._cancel_post_vad_flush()
+        delay_secs = self._post_vad_flush_delay_ms / 1000.0
+        self._post_vad_flush_task = asyncio.create_task(
+            self._run_post_vad_flush(delay_secs, turn_id=turn_id)
+        )
+
+    async def _run_post_vad_flush(self, delay_secs: float, *, turn_id: int | None = None) -> None:
+        try:
+            await asyncio.sleep(delay_secs)
+            ws = self._ws
+            if (
+                self._closed
+                or not self._connected
+                or ws is None
+                or self._post_vad_flush_sent_for_utterance
+            ):
+                return
+            has_interim = bool(self._last_interim_text or self._active_utterance_open)
+            if not has_interim:
+                return
+            # Guard before awaiting send so concurrent triggers can never double-send.
+            self._post_vad_flush_sent_for_utterance = True
+            await asyncio.wait_for(
+                ws.send(json.dumps({"realtimeInput": {"audioStreamEnd": True}})),
+                timeout=1.0,
+            )
+            self._post_vad_flush_count += 1
+            if self._session_metrics is not None:
+                log_fn = getattr(self._session_metrics, "log_event", None)
+                if callable(log_fn):
+                    log_fn(
+                        "stt_post_vad_flush_sent",
+                        turn_id=turn_id,
+                        has_interim=has_interim,
+                        delay_ms=self._post_vad_flush_delay_ms,
+                    )
+            else:
+                logger.info(
+                    "stt_post_vad_flush_sent",
+                    extra={
+                        "turn_id": turn_id,
+                        "has_interim": has_interim,
+                        "delay_ms": self._post_vad_flush_delay_ms,
+                    },
+                )
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            # Keep session WebSocket open on transient nudge errors.
+            logger.warning(
+                "stt_post_vad_flush_failed",
+                extra={"turn_id": turn_id, "error_type": type(exc).__name__},
+            )
+        finally:
+            if self._post_vad_flush_task is asyncio.current_task():
+                self._post_vad_flush_task = None
 
     def reset_utterance_dedup(self) -> None:
         """Reset duplicate suppression when a new user speech turn begins.
@@ -540,6 +628,8 @@ class GeminiLiveSTTService(STTService):
             if isinstance(text, str) and text.strip():
                 cleaned = text.strip()
                 now = time.monotonic()
+                self._cancel_post_vad_flush()
+                self._post_vad_flush_sent_for_utterance = False
                 self._last_interim_text = ""
                 self._active_utterance_open = False
                 if (
@@ -601,6 +691,7 @@ class GeminiLiveSTTService(STTService):
     async def _disconnect(self) -> None:
         self._closed = True
         self._connected = False
+        self._cancel_post_vad_flush()
         current = asyncio.current_task()
         for task_attr in ("_send_task", "_recv_task"):
             task: asyncio.Task[None] | None = getattr(self, task_attr, None)
@@ -763,6 +854,18 @@ class ResilientSTTService(STTService):
         fn = getattr(active, "reset_utterance_dedup", None)
         if callable(fn):
             fn()
+
+    def notify_vad_started(self) -> None:
+        active = self._active
+        fn = getattr(active, "notify_vad_started", None)
+        if callable(fn):
+            fn()
+
+    def notify_vad_stopped(self, *, turn_id: int | None = None) -> None:
+        active = self._active
+        fn = getattr(active, "notify_vad_stopped", None)
+        if callable(fn):
+            fn(turn_id=turn_id)
 
     def status_snapshot(self) -> dict[str, Any]:
         return {
@@ -1137,6 +1240,7 @@ def build_stt_service(
             connect_timeout_seconds=settings.stt_connect_timeout_seconds,
             audio_queue_max_frames=settings.stt_audio_queue_max_frames,
             on_fatal_error=on_fatal,
+            session_metrics=session_metrics,
         )
 
     return ResilientSTTService(
